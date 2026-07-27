@@ -24,9 +24,9 @@ use axum::{Router, routing::get};
 use tower_http::trace::TraceLayer;
 use utoipa_swagger_ui::SwaggerUi;
 
-use airegistry_kernel::AppState;
-use airegistry_kernel::config::Config;
-use airegistry_kernel::product::Product;
+use svod_kernel::AppState;
+use svod_kernel::config::Config;
+use svod_kernel::product::Product;
 
 /// Собирает роутер и адрес из конфигурации. Хранилище — Postgres при заданном
 /// `DATABASE_URL`, иначе in-memory.
@@ -67,7 +67,7 @@ pub async fn build_app(
 
     // Состав плагинов продукта. Собираем ДО хранилища: именно плагины знают,
     // какие таблицы им нужны и чем закрыть свои порты.
-    let mut registry = airegistry_kernel::plugin::PluginRegistry::new(cfg.plugins_disabled.clone());
+    let mut registry = svod_kernel::plugin::PluginRegistry::new(cfg.plugins_disabled.clone());
     for plugin in product.plugins() {
         registry.register(plugin);
     }
@@ -87,33 +87,31 @@ pub async fn build_app(
         }
     }
 
-    let mut platform = airegistry_kernel::platform::Platform::new();
+    let mut platform = svod_kernel::platform::Platform::new();
     // Факты установки: их спрашивает любой плагин, которому они нужны (демо-режим,
     // прод-инварианты, экран первичной настройки) — из реестра, а не из статики
     // процесса.
-    platform.provide::<airegistry_kernel::platform::Install>(Arc::new(
-        airegistry_kernel::platform::Install {
-            prod_mode: cfg.prod_mode,
-            demo_data: cfg.seed_demo_data,
-            database: cfg.database_url.is_some(),
-            cors_locked: cfg.cors_allowed_origins.is_some(),
-        },
-    ));
-    platform.provide::<airegistry_kernel::platform::EnabledPlugins>(Arc::new(
-        airegistry_kernel::platform::EnabledPlugins(registry.enabled_ids()),
+    platform.provide::<svod_kernel::platform::Install>(Arc::new(svod_kernel::platform::Install {
+        prod_mode: cfg.prod_mode,
+        demo_data: cfg.seed_demo_data,
+        database: cfg.database_url.is_some(),
+        cors_locked: cfg.cors_allowed_origins.is_some(),
+    }));
+    platform.provide::<svod_kernel::platform::EnabledPlugins>(Arc::new(
+        svod_kernel::platform::EnabledPlugins(registry.enabled_ids()),
     ));
     // Модель ролей продукта: какие роли есть и что каждая может. Служба, а не
     // глобал: у Репозитория роли другие, и в одном процессе они не должны
     // мешать друг другу.
-    platform.provide::<airegistry_kernel::authz::RoleModel>(Arc::new(product.role_model()));
+    platform.provide::<svod_kernel::authz::RoleModel>(Arc::new(product.role_model()));
     // Реестр плагинов — тоже служба: по нему раздел настроек раздаёт
     // изменившиеся настройки плагинам на лету (`Plugin::configure`). Раньше это
     // делал отдельный шов ядра, который перестали закрывать, — и сохранённые
     // настройки применялись только после перезапуска.
-    platform.provide::<airegistry_kernel::plugin::PluginRegistry>(registry.clone());
+    platform.provide::<svod_kernel::plugin::PluginRegistry>(registry.clone());
     // Схема полей продукта — служба, а не глобал: её берут из реестра и
     // хранилище (нормализация продуктовых полей), и обработчики каталога.
-    platform.provide::<airegistry_kernel::domain::schema::ObjectSchema>(Arc::new(product.schema()));
+    platform.provide::<svod_kernel::domain::schema::ObjectSchema>(Arc::new(product.schema()));
     // Каждый плагин кладёт в реестр служб СВОИ реализации портов (и, если надо,
     // наполняет пустое хранилище своими стартовыми данными). Хост не знает ни
     // одной таблицы: он лишь передал ручку.
@@ -137,7 +135,7 @@ pub async fn build_app(
     // сохранение настроек в админке переинициализирует их на лету.
     // Эффективные настройки — из снимка в реестре: обвязка не знает, какой
     // плагин их собирает, и продукт без раздела настроек тоже поднимется.
-    let eff = airegistry_kernel::settings_snapshot::current(&state);
+    let eff = svod_kernel::settings_snapshot::current(&state);
 
     // Швы платформы закрывают САМИ плагины: хост не знает, кто даёт справочник
     // людей, подсказки значений, перенос авторства или рассылку уведомлений.

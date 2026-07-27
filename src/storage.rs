@@ -14,8 +14,8 @@ use diesel_async::pooled_connection::deadpool::Pool;
 use diesel_async::{AsyncConnection, AsyncPgConnection};
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness};
 
-use airegistry_kernel::error::{ApiResult, AppError};
-use airegistry_kernel::storage::{Storage, internal};
+use svod_kernel::error::{ApiResult, AppError};
+use svod_kernel::storage::{Storage, internal};
 
 // Общих миграций у платформы нет: таблицы привозят плагины
 // (`Plugin::migrations`). Продукт может передать СВОИ — так у реестра ИИ
@@ -90,10 +90,7 @@ async fn run_migrations(url: &str, migrations: EmbeddedMigrations) -> ApiResult<
 /// миграций (фаза 6, шаг 4).
 pub async fn apply_plugin_migrations(
     url: &str,
-    sets: &[(
-        &'static str,
-        &'static [airegistry_kernel::migrations::Migration],
-    )],
+    sets: &[(&'static str, &'static [svod_kernel::migrations::Migration])],
 ) -> ApiResult<usize> {
     use diesel_async::{RunQueryDsl, SimpleAsyncConnection};
 
@@ -121,7 +118,7 @@ pub async fn apply_plugin_migrations(
                 .map(|r| r.version)
                 .collect();
 
-        for m in airegistry_kernel::migrations::pending(migrations, &done) {
+        for m in svod_kernel::migrations::pending(migrations, &done) {
             // Отметка-признак: таблица уже существует (её создали общие миграции
             // существующей установки) — записываем миграцию как пройденную, но
             // НЕ выполняем. Боевую базу перенос таблиц к плагинам не трогает.

@@ -95,12 +95,12 @@ fn user_agent(headers: &HeaderMap) -> String {
 /// Личность из cookie-сессии (логин:роль) или гость — для security-лога.
 ///
 /// Модель ролей здесь не нужна: в журнал идут логин и ключ роли.
-fn current_user(state: &airegistry_kernel::AppState, headers: &HeaderMap) -> String {
+fn current_user(state: &svod_kernel::AppState, headers: &HeaderMap) -> String {
     let jar = CookieJar::from_headers(headers);
     state
-        .get::<dyn airegistry_kernel::session::Session>()
+        .get::<dyn svod_kernel::session::Session>()
         .and_then(|session| {
-            jar.get(airegistry_kernel::session::COOKIE)
+            jar.get(svod_kernel::session::COOKIE)
                 .and_then(|c| session.decode(c.value(), None))
         })
         .map(|u| format!("{}:{:?}", u.sub, u.role))
@@ -109,7 +109,7 @@ fn current_user(state: &airegistry_kernel::AppState, headers: &HeaderMap) -> Str
 
 /// Middleware: детект инъекций. При срабатывании — security-лог + 400.
 pub async fn inject_guard(
-    axum::extract::State(state): axum::extract::State<airegistry_kernel::AppState>,
+    axum::extract::State(state): axum::extract::State<svod_kernel::AppState>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
@@ -170,7 +170,7 @@ pub async fn inject_guard(
 
 /// Middleware: access-log на каждый запрос (полноценное логирование платформы).
 pub async fn access_log(
-    axum::extract::State(state): axum::extract::State<airegistry_kernel::AppState>,
+    axum::extract::State(state): axum::extract::State<svod_kernel::AppState>,
     req: Request<Body>,
     next: Next,
 ) -> Response {

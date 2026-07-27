@@ -17,8 +17,8 @@ use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::CookieJar;
 use tower_http::cors::CorsLayer;
 
-use airegistry_kernel::authz::caps::ADMIN;
-use airegistry_kernel::session::{COOKIE, Session};
+use svod_kernel::authz::caps::ADMIN;
+use svod_kernel::session::{COOKIE, Session};
 
 pub async fn healthz() -> &'static str {
     "ok"
@@ -28,18 +28,14 @@ pub async fn healthz() -> &'static str {
 /// Нет сессии → 401, иная роль → 403. Cookie приходит same-origin (за reverse-proxy
 /// фронт и API на одном домене; в dev — через vite-прокси).
 pub async fn require_admin(
-    axum::extract::State(state): axum::extract::State<airegistry_kernel::AppState>,
+    axum::extract::State(state): axum::extract::State<svod_kernel::AppState>,
     req: Request,
     next: Next,
 ) -> Response {
     let jar = CookieJar::from_headers(req.headers());
     let user = state.get::<dyn Session>().and_then(|session| {
-        jar.get(COOKIE).and_then(|c| {
-            session.decode(
-                c.value(),
-                state.get::<airegistry_kernel::authz::RoleModel>(),
-            )
-        })
+        jar.get(COOKIE)
+            .and_then(|c| session.decode(c.value(), state.get::<svod_kernel::authz::RoleModel>()))
     });
     match user {
         Some(u) if u.can(ADMIN) => next.run(req).await,
