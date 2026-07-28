@@ -33,6 +33,9 @@ use svod_kernel::product::Product;
 pub async fn build_app(
     cfg: Config,
     product: &dyn Product,
+    // Версия ХОСТА продукта (env!("CARGO_PKG_VERSION") его крейта): именно её
+    // показывает /config и штампует выкат из тега.
+    product_version: &'static str,
     product_migrations: Option<diesel_migrations::EmbeddedMigrations>,
     api_doc: utoipa::openapi::OpenApi,
 ) -> anyhow::Result<(Router, SocketAddr)> {
@@ -88,6 +91,13 @@ pub async fn build_app(
     }
 
     let mut platform = svod_kernel::platform::Platform::new();
+    platform.provide::<svod_kernel::product::ProductInfo>(Arc::new(
+        svod_kernel::product::ProductInfo {
+            id: product.id(),
+            name: product.name(),
+            version: product_version,
+        },
+    ));
     // Факты установки: их спрашивает любой плагин, которому они нужны (демо-режим,
     // прод-инварианты, экран первичной настройки) — из реестра, а не из статики
     // процесса.
