@@ -13,6 +13,7 @@
 //! обвязку, не трогая платформу; а тем, кого axum устраивает, не придётся
 //! копировать восемьсот строк в каждый новый проект.
 pub mod http;
+pub mod live;
 pub mod security;
 pub mod storage;
 
@@ -188,6 +189,12 @@ pub async fn build_app(
         // Безопасность + логирование: детект инъекций (внутри) и access-log
         // (снаружи — логирует и отклонённые запросы). Слои применяются bottom-up,
         // поэтому access_log добавлен последним → он самый внешний.
+        // Оповещение об изменениях (live): внутри защиты — до шины доходят только
+        // запросы, прошедшие проверку, и только успешные.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::live::announce_changes,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::security::inject_guard,
