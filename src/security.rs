@@ -128,10 +128,21 @@ pub async fn inject_guard(
         .unwrap_or(raw);
     let mut hit = detect(&decoded);
 
+    // multipart/form-data — это бинарные загрузки файлов (аватары, вложения).
+    // Их бессмысленно сканировать на текстовые инъекции, а буфер скана (1 МБ)
+    // резал 413 любой файл крупнее мегабайта. Пропускаем — файлы едут в приватное
+    // хранилище, а не в SQL/HTML.
+    let is_multipart = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().starts_with("multipart/form-data"))
+        .unwrap_or(false);
+
     // Тело — только для методов с телом и не для доверенного MDM-приёмника.
     let scan_body = hit.is_none()
         && matches!(method, Method::POST | Method::PUT | Method::PATCH)
-        && !uri.path().starts_with("/api/v1/mdm/");
+        && !uri.path().starts_with("/api/v1/mdm/")
+        && !is_multipart;
 
     let req = if scan_body {
         let (parts, body) = req.into_parts();
