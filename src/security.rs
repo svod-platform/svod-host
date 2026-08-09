@@ -95,15 +95,38 @@ fn user_agent(headers: &HeaderMap) -> String {
 /// Личность из cookie-сессии (логин:роль) или гость — для security-лога.
 ///
 /// Модель ролей здесь не нужна: в журнал идут логин и ключ роли.
-fn current_user(state: &svod_kernel::AppState, headers: &HeaderMap) -> String {
+/// Bearer-токен из заголовка (без префикса). None — заголовка нет или он не Bearer.
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
+    raw.strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+/// Кто сделал запрос — для журнала доступа и security-логов.
+///
+/// Порядок тот же, что у штатного экстрактора: cookie-сессия, затем
+/// долгоживущий API-токен. Без второй ветки действия агентов и интеграций
+/// (`mytask_*`) писались в журнал как `guest`, хотя выполнялись с правами
+/// владельца токена — по логам нельзя было понять, кто менял данные.
+async fn current_user(state: &svod_kernel::AppState, headers: &HeaderMap) -> String {
+    let model = state.get::<svod_kernel::authz::RoleModel>();
     let jar = CookieJar::from_headers(headers);
-    state
+    let mut user = state
         .get::<dyn svod_kernel::session::Session>()
         .and_then(|session| {
             jar.get(svod_kernel::session::COOKIE)
-                .and_then(|c| session.decode(c.value(), None))
-        })
-        .map(|u| format!("{}:{:?}", u.sub, u.role))
+                .and_then(|c| session.decode(c.value(), model.clone()))
+        });
+    if user.is_none()
+        && let Some(tok) = bearer_token(headers)
+        && tok.starts_with("mytask_")
+        && let Some(resolver) = state.get::<dyn svod_kernel::session::ApiTokenResolver>()
+    {
+        user = resolver.resolve(&tok, model.clone()).await;
+    }
+    user.map(|u| format!("{}:{:?}", u.sub, u.role))
         .unwrap_or_else(|| "guest".into())
 }
 
@@ -163,10 +186,11 @@ pub async fn inject_guard(
     };
 
     if let Some(category) = hit {
+        let who = current_user(&state, &headers).await;
         tracing::warn!(
             target: "security",
             category,
-            user = %current_user(&state, &headers),
+            user = %who,
             ip = %client_ip(&headers, conn),
             ua = %user_agent(&headers),
             method = %method,
@@ -197,6 +221,7 @@ pub async fn access_log(
 
     let resp = next.run(req).await;
 
+    let who = current_user(&state, &headers).await;
     tracing::info!(
         target: "access",
         req_id = %req_id,
@@ -205,7 +230,7 @@ pub async fn access_log(
         status = resp.status().as_u16(),
         ms = start.elapsed().as_millis() as u64,
         ip = %client_ip(&headers, conn),
-        user = %current_user(&state, &headers),
+        user = %who,
         ua = %user_agent(&headers),
         "request"
     );
