@@ -2,9 +2,22 @@
 //! логирование (кто/откуда). Diesel уже параметризует запросы (SQLi через ORM
 //! не проходит), это defense-in-depth + аудит атак.
 //!
-//! - `inject_guard` — сканирует путь/строку запроса и тело (POST/PUT/PATCH) на
-//!   сигнатуры атак; при детекте логирует источник (target `security`) и отвечает
-//!   400. Тело MDM-подписки не сканируем (доверенный, токен-гейт, произвольный jsonb).
+//! - `inject_guard` — сканирует путь и строку запроса на сигнатуры атак; при
+//!   детекте логирует источник (target `security`) и отвечает 400.
+//!
+//!   ТЕЛО ЗАПРОСА ПРОВЕРЯЕТСЯ, НО НЕ ОТКЛОНЯЕТСЯ. Причина: в адресе такие
+//!   подстроки не встречаются в мирной жизни, а в тексте — сплошь и рядом. Это
+//!   трекер для разработчиков: здесь пишут пути к файлам, примеры команд,
+//!   имена системных таблиц и код. 17.08 выяснилось, что нельзя отправить
+//!   сообщение со словами «файл ..&#47;src/main.rs», «sleep(5)» или названием
+//!   языка с двоеточием — ответ 400 «Недопустимый ввод», без объяснения. На
+//!   этом же споткнулась задача, описывающая сам дефект: её текст блокировался
+//!   тем, что она описывает.
+//!
+//!   Защита от инъекций стоит там, где она работает: Diesel параметризует
+//!   запросы, разметка экранируется при выводе. Скан текста ничего к этому не
+//!   добавляет, а мешать успевает. Поэтому для тела остаётся аудит: совпадение
+//!   пишется в журнал `security` как подозрительное и пропускается дальше.
 //! - `access_log` — на каждый запрос: метод/путь/статус/латентность + user/IP/UA/req_id.
 use std::net::SocketAddr;
 use std::time::Instant;
@@ -65,6 +78,31 @@ fn detect(s: &str) -> Option<&'static str> {
         return Some("cmd_injection");
     }
     None
+}
+
+/// Что делать с найденной сигнатурой — зависит от того, ГДЕ она найдена.
+///
+/// В адресе такие подстроки не встречаются в мирной жизни, поэтому запрос
+/// отклоняем. В теле — встречаются постоянно: это трекер для разработчиков, тут
+/// пишут пути к файлам, примеры команд и имена системных таблиц. Отказ по телу
+/// ломал обычную переписку, ничего не защищая: от инъекций спасают
+/// параметризованные запросы и экранирование при выводе, а не поиск подстрок.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Отклонить запрос (совпадение в адресе), с названием категории.
+    Reject(&'static str),
+    /// Пропустить, но записать в журнал как подозрительное (совпадение в теле).
+    Observe(&'static str),
+    /// Ничего не найдено.
+    Pass,
+}
+
+pub(crate) fn verdict(uri_hit: Option<&'static str>, body_hit: Option<&'static str>) -> Verdict {
+    match (uri_hit, body_hit) {
+        (Some(c), _) => Verdict::Reject(c),
+        (None, Some(c)) => Verdict::Observe(c),
+        (None, None) => Verdict::Pass,
+    }
 }
 
 /// IP клиента: за reverse-proxy — `X-Forwarded-For`/`X-Real-IP`, иначе сокет.
@@ -149,7 +187,7 @@ pub async fn inject_guard(
     let decoded = urlencoding::decode(&raw)
         .map(|c| c.into_owned())
         .unwrap_or(raw);
-    let mut hit = detect(&decoded);
+    let hit = detect(&decoded);
 
     // multipart/form-data — это бинарные загрузки файлов (аватары, вложения).
     // Их бессмысленно сканировать на текстовые инъекции, а буфер скана (1 МБ)
@@ -171,8 +209,18 @@ pub async fn inject_guard(
         let (parts, body) = req.into_parts();
         match to_bytes(body, BODY_LIMIT).await {
             Ok(bytes) => {
-                if let Ok(txt) = std::str::from_utf8(&bytes) {
-                    hit = detect(txt);
+                // Совпадение в теле — повод присмотреться, а НЕ отказать: в
+                // тексте задачи путь «..&#47;src» и пример команды законны.
+                // Отказ здесь ломал обычную переписку и не добавлял защиты.
+                let body_hit = std::str::from_utf8(&bytes).ok().and_then(detect);
+                if let Verdict::Observe(category) = verdict(None, body_hit) {
+                    tracing::info!(
+                        target: "security",
+                        category,
+                        method = %method,
+                        path = %uri.path(),
+                        "сигнатура в теле запроса — пропущено, тело не отклоняем"
+                    );
                 }
                 Request::from_parts(parts, Body::from(bytes))
             }
@@ -185,7 +233,7 @@ pub async fn inject_guard(
         req
     };
 
-    if let Some(category) = hit {
+    if let Verdict::Reject(category) = verdict(hit, None) {
         let who = current_user(&state, &headers).await;
         tracing::warn!(
             target: "security",
@@ -197,7 +245,13 @@ pub async fn inject_guard(
             path = %uri.path(),
             "injection attempt detected — request rejected"
         );
-        return (StatusCode::BAD_REQUEST, "Недопустимый ввод").into_response();
+        // Называем, ЧТО отвергнуто: по «Недопустимый ввод» нельзя починить
+        // собственный запрос, а отвергается здесь только адрес.
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("Адрес запроса отклонён: похоже на {category}"),
+        )
+            .into_response();
     }
 
     next.run(req).await
@@ -235,4 +289,54 @@ pub async fn access_log(
         "request"
     );
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Verdict, detect, verdict};
+
+    /// Сигнатуры в АДРЕСЕ по-прежнему отклоняются: там им взяться неоткуда.
+    #[test]
+    fn совпадение_в_адресе_отклоняет_запрос() {
+        let hit = detect("/api/v1/files/../../etc/passwd");
+        assert!(hit.is_some(), "обход каталога в адресе распознан");
+        assert_eq!(verdict(hit, None), Verdict::Reject("path_traversal"));
+    }
+
+    /// Совпадение в ТЕЛЕ только наблюдаем. Это и есть суть правки: до неё
+    /// сообщение со словами «файл ../src/main.rs» отправить было нельзя.
+    #[test]
+    fn совпадение_в_теле_только_наблюдаем() {
+        for text in [
+            "смотри файл ../src/main.rs",
+            "выполни TOK=$(cat secret)",
+            "в тесте стоит sleep(5), поэтому медленно",
+            "глянь information_schema.tables",
+            "открой консоль, там javascript: и дальше код",
+        ] {
+            let hit = detect(text);
+            assert!(hit.is_some(), "фильтр всё ещё видит сигнатуру в «{text}»");
+            assert!(
+                matches!(verdict(None, hit), Verdict::Observe(_)),
+                "но запрос не отклоняется: «{text}»"
+            );
+        }
+    }
+
+    /// Мирный текст не трогаем вовсе.
+    #[test]
+    fn обычный_текст_проходит_без_отметок() {
+        assert_eq!(detect("Проверил замер на GPU, всё сходится"), None);
+        assert_eq!(verdict(None, None), Verdict::Pass);
+    }
+
+    /// Адрес важнее тела: если совпало и там и там, отказ по адресу.
+    #[test]
+    fn адрес_важнее_тела() {
+        assert_eq!(
+            verdict(Some("xss"), Some("sqli")),
+            Verdict::Reject("xss"),
+            "решает адрес"
+        );
+    }
 }
