@@ -135,7 +135,10 @@ fn user_agent(headers: &HeaderMap) -> String {
 /// Модель ролей здесь не нужна: в журнал идут логин и ключ роли.
 /// Bearer-токен из заголовка (без префикса). None — заголовка нет или он не Bearer.
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
+    let raw = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
     raw.strip_prefix("Bearer ")
         .or_else(|| raw.strip_prefix("bearer "))
         .map(|t| t.trim().to_string())

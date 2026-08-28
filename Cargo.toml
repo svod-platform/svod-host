@@ -1,6 +1,6 @@
 [package]
 name = "svod-host"
-version = "0.1.0"
+version = "0.1.1"
 # Версионируется независимо: это обвязка, а не контракт.
 edition = "2024"
 
