@@ -180,6 +180,9 @@ pub async fn build_app(
     // `/api/v1` собирается ЦЕЛИКОМ из роутеров включённых плагинов: своих
     // маршрутов у оболочки не осталось. Общее состояние применяется один раз.
     let api_v1 = registry.router().with_state(state.clone());
+    // Слои продукта — поверх маршрутов всех плагинов, но внутри общей защиты и
+    // журнала доступа: отклонённое продуктом тоже попадает в журнал.
+    let api_v1 = product.layer(api_v1, &state);
 
     let app = Router::new()
         .route("/healthz", get(crate::http::healthz))
