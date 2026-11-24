@@ -1,8 +1,8 @@
 //! Обвязка запуска: из чего собирается работающее приложение.
 //!
-//! Здесь всё, что одинаково у любого продукта на axum: порядок старта (открыть
-//! хранилище → собрать реестр служб → проверить манифесты → подключить швы →
-//! раздать настройки), сборка роутера, слои безопасности и журнала, гейт
+//! Здесь всё, что одинаково у любого продукта на axum: проверка манифестов,
+//! подготовка хранилища, регистрация и подключение служб, применение настроек,
+//! сборка роутера, слои безопасности и журнала, гейт
 //! Swagger, проверки живости.
 //!
 //! Продуктовое приходит параметрами: сам продукт (состав плагинов, схема полей,
@@ -29,8 +29,7 @@ use svod_kernel::AppState;
 use svod_kernel::config::Config;
 use svod_kernel::product::Product;
 
-/// Собирает роутер и адрес из конфигурации. Хранилище — Postgres при заданном
-/// `DATABASE_URL`, иначе in-memory.
+/// Собирает роутер и адрес из конфигурации и состава продукта.
 pub async fn build_app(
     cfg: Config,
     product: &dyn Product,
@@ -57,41 +56,29 @@ pub async fn build_app(
     // один продукт платформы отличается от другого.
     tracing::info!("product: {} ({})", product.id(), product.name());
 
-    // Хранилище: хост открывает базу и раздаёт ручку. ЧТО в ней лежит — знание
-    // плагинов: таблицы, строки и запросы принадлежат владельцу данных, и он же
-    // кладёт свои реализации в реестр служб (`Plugin::provide_ports` ниже).
-    let storage = storage::open(
-        cfg.database_url.as_ref(),
-        cfg.db_pool_max_size,
-        cfg.prod_mode,
-        cfg.seed_demo_data,
-        product_migrations,
-    )
-    .await?;
-
-    // Состав плагинов продукта. Собираем ДО хранилища: именно плагины знают,
-    // какие таблицы им нужны и чем закрыть свои порты.
     let mut registry = svod_kernel::plugin::PluginRegistry::new(cfg.plugins_disabled.clone());
     for plugin in product.plugins() {
         registry.register(plugin);
     }
+    // Несовместимая сборка не должна накатывать миграции.
+    let problems = registry.check_manifests();
+    if !problems.is_empty() {
+        anyhow::bail!("ошибки состава плагинов:\n  {}", problems.join("\n  "));
+    }
     let registry = Arc::new(registry);
 
-    // Таблицы, которые плагины привозят с собой (фаза 6, шаг 4). Общие миграции
-    // продукта уже накатило открытие хранилища.
-    if let Some(url) = &cfg.database_url {
-        let sets = registry.migrations();
-        if !sets.is_empty() {
-            let n = storage::apply_plugin_migrations(url, &sets)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            if n > 0 {
-                tracing::info!("plugin migrations applied: {n}");
-            }
-        }
-    }
+    let storage =
+        storage::prepare(&cfg, product.storage_mode(), product_migrations, &registry).await?;
 
     let mut platform = svod_kernel::platform::Platform::new();
+    let mut database = false;
+    if let Some(storage) = storage {
+        if let Some(pool) = storage.pool() {
+            platform.add_readiness_probe(Arc::new(http::PostgresReadiness(pool.clone())));
+            database = true;
+        }
+        platform.provide(Arc::new(storage));
+    }
     platform.provide::<svod_kernel::product::ProductInfo>(Arc::new(
         svod_kernel::product::ProductInfo {
             id: product.id(),
@@ -105,7 +92,7 @@ pub async fn build_app(
     platform.provide::<svod_kernel::platform::Install>(Arc::new(svod_kernel::platform::Install {
         prod_mode: cfg.prod_mode,
         demo_data: cfg.seed_demo_data,
-        database: cfg.database_url.is_some(),
+        database,
         cors_locked: cfg.cors_allowed_origins.is_some(),
     }));
     platform.provide::<svod_kernel::platform::EnabledPlugins>(Arc::new(
@@ -123,15 +110,12 @@ pub async fn build_app(
     // Схема полей продукта — служба, а не глобал: её берут из реестра и
     // хранилище (нормализация продуктовых полей), и обработчики каталога.
     platform.provide::<svod_kernel::domain::schema::ObjectSchema>(Arc::new(product.schema()));
-    // Каждый плагин кладёт в реестр служб СВОИ реализации портов (и, если надо,
-    // наполняет пустое хранилище своими стартовыми данными). Хост не знает ни
-    // одной таблицы: он лишь передал ручку.
-    registry.provide_ports_all(&storage, &mut platform).await?;
+    registry.provide_ports_all(&mut platform).await?;
 
     // Манифесты сверяются с реальностью ДО подключения швов и раздачи настроек:
     // иначе несобранная зависимость всплывает паникой внутри чужого плагина, а
     // не внятным сообщением при старте.
-    let problems = registry.check_requirements(&platform);
+    let problems = registry.check_ports(&platform);
     if !problems.is_empty() {
         anyhow::bail!(
             "зависимости плагинов не удовлетворены:\n  {}",
@@ -186,7 +170,10 @@ pub async fn build_app(
 
     let app = Router::new()
         .route("/healthz", get(crate::http::healthz))
-        .route("/readyz", get(crate::http::readyz))
+        .route(
+            "/readyz",
+            get(crate::http::readyz).with_state(state.clone()),
+        )
         .nest("/api/v1", api_v1)
         .merge(swagger)
         // Безопасность + логирование: детект инъекций (внутри) и access-log
