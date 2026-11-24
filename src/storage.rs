@@ -11,15 +11,64 @@
 //! при добавлении любого плагина со своими таблицами.
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::deadpool::Pool;
-use diesel_async::{AsyncConnection, AsyncPgConnection};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness};
 
+use svod_kernel::config::Config;
 use svod_kernel::error::{ApiResult, AppError};
-use svod_kernel::storage::{Storage, internal};
+use svod_kernel::migrations::Migration;
+use svod_kernel::platform::Port;
+use svod_kernel::plugin::PluginRegistry;
+use svod_kernel::storage::{Storage, StorageMode, internal};
 
 // Общих миграций у платформы нет: таблицы привозят плагины
 // (`Plugin::migrations`). Продукт может передать СВОИ — так у реестра ИИ
 // остаётся его накопленная история, которую переписывать нельзя.
+
+pub(crate) async fn prepare(
+    cfg: &Config,
+    mode: StorageMode,
+    product_migrations: Option<EmbeddedMigrations>,
+    registry: &PluginRegistry,
+) -> anyhow::Result<Option<Storage>> {
+    if mode == StorageMode::PluginManaged {
+        anyhow::ensure!(
+            product_migrations.is_none(),
+            "сборка с хранилищами плагинов передала хосту SQL-миграции продукта"
+        );
+        for plugin in registry.enabled() {
+            let manifest = plugin.manifest();
+            anyhow::ensure!(
+                !manifest.requires.contains(&Storage::NAME),
+                "плагин «{}» требует порт «{}», а хранилища подключают плагины",
+                manifest.id,
+                Storage::NAME
+            );
+            anyhow::ensure!(
+                plugin.migrations().is_empty(),
+                "плагин «{}» передал хосту SQL-миграции",
+                manifest.id
+            );
+        }
+        return Ok(None);
+    }
+
+    let plugin_migrations = if cfg.database_url.is_some() {
+        registry.migrations()
+    } else {
+        Vec::new()
+    };
+    open_with_plugin_migrations(
+        cfg.database_url.as_ref(),
+        cfg.db_pool_max_size,
+        cfg.prod_mode,
+        cfg.seed_demo_data,
+        product_migrations,
+        &plugin_migrations,
+    )
+    .await
+    .map(Some)
+}
 
 /// Открыть хранилище по конфигурации.
 ///
@@ -33,11 +82,30 @@ pub async fn open(
     seed_demo: bool,
     product_migrations: Option<EmbeddedMigrations>,
 ) -> anyhow::Result<Storage> {
+    open_with_plugin_migrations(
+        database_url,
+        pool_max_size,
+        prod_mode,
+        seed_demo,
+        product_migrations,
+        &[],
+    )
+    .await
+}
+
+async fn open_with_plugin_migrations(
+    database_url: Option<&String>,
+    pool_max_size: Option<usize>,
+    prod_mode: bool,
+    seed_demo: bool,
+    product_migrations: Option<EmbeddedMigrations>,
+    plugin_migrations: &[(&'static str, &'static [Migration])],
+) -> anyhow::Result<Storage> {
     match database_url {
         Some(url) => {
             tracing::info!("DATABASE_URL set — Postgres storage (diesel-async)");
-            if let Some(m) = product_migrations {
-                run_migrations(url, m)
+            if product_migrations.is_some() || !plugin_migrations.is_empty() {
+                migrate(url, product_migrations, plugin_migrations)
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
             }
@@ -61,11 +129,44 @@ pub async fn open(
     }
 }
 
+async fn migrate(
+    url: &str,
+    product_migrations: Option<EmbeddedMigrations>,
+    plugin_migrations: &[(&'static str, &'static [Migration])],
+) -> ApiResult<()> {
+    // Одна сессия держит блокировку до завершения обеих фаз.
+    let mut conn = migration_connection(url).await?;
+    if let Some(migrations) = product_migrations {
+        conn = run_migrations(conn, migrations).await?;
+    }
+    if !plugin_migrations.is_empty() {
+        let count = run_plugin_migrations(&mut conn, plugin_migrations).await?;
+        if count > 0 {
+            tracing::info!("plugin migrations applied: {count}");
+        }
+    }
+    Ok(())
+}
+
+async fn migration_connection(url: &str) -> ApiResult<AsyncPgConnection> {
+    const LOCK_KEY: i64 = i64::from_be_bytes(*b"SVODmig1");
+    // Соединение выделено для миграций. Закрытие сессии освобождает блокировку.
+    let mut conn = AsyncPgConnection::establish(url).await.map_err(internal)?;
+    diesel::sql_query("SELECT pg_advisory_lock($1)")
+        .bind::<diesel::sql_types::BigInt, _>(LOCK_KEY)
+        .execute(&mut conn)
+        .await
+        .map_err(internal)?;
+    Ok(conn)
+}
+
 /// Накатывает невыполненные общие миграции продукта по порядку (при старте).
-async fn run_migrations(url: &str, migrations: EmbeddedMigrations) -> ApiResult<()> {
+async fn run_migrations(
+    conn: AsyncPgConnection,
+    migrations: EmbeddedMigrations,
+) -> ApiResult<AsyncPgConnection> {
     use diesel_async::async_connection_wrapper::AsyncConnectionWrapper;
 
-    let conn = AsyncPgConnection::establish(url).await.map_err(internal)?;
     let mut wrapper = AsyncConnectionWrapper::<AsyncPgConnection>::from(conn);
     tokio::task::spawn_blocking(move || {
         let applied = wrapper
@@ -74,11 +175,10 @@ async fn run_migrations(url: &str, migrations: EmbeddedMigrations) -> ApiResult<
         for m in &applied {
             tracing::info!("migration applied {}", m);
         }
-        Ok::<_, AppError>(())
+        Ok(wrapper.into_inner())
     })
     .await
-    .map_err(internal)??;
-    Ok(())
+    .map_err(internal)?
 }
 
 /// Накатить миграции плагинов.
@@ -90,11 +190,16 @@ async fn run_migrations(url: &str, migrations: EmbeddedMigrations) -> ApiResult<
 /// миграций (фаза 6, шаг 4).
 pub async fn apply_plugin_migrations(
     url: &str,
-    sets: &[(&'static str, &'static [svod_kernel::migrations::Migration])],
+    sets: &[(&'static str, &'static [Migration])],
 ) -> ApiResult<usize> {
-    use diesel_async::{RunQueryDsl, SimpleAsyncConnection};
+    let mut conn = migration_connection(url).await?;
+    run_plugin_migrations(&mut conn, sets).await
+}
 
-    let mut conn = AsyncPgConnection::establish(url).await.map_err(internal)?;
+async fn run_plugin_migrations(
+    conn: &mut AsyncPgConnection,
+    sets: &[(&'static str, &'static [Migration])],
+) -> ApiResult<usize> {
     conn.batch_execute(
         "CREATE TABLE IF NOT EXISTS plugin_migrations (
              plugin TEXT NOT NULL,
@@ -111,7 +216,7 @@ pub async fn apply_plugin_migrations(
         let done: Vec<String> =
             diesel::sql_query("SELECT version FROM plugin_migrations WHERE plugin = $1")
                 .bind::<diesel::sql_types::Text, _>(*plugin)
-                .load::<AppliedVersion>(&mut conn)
+                .load::<AppliedVersion>(conn)
                 .await
                 .map_err(internal)?
                 .into_iter()
@@ -123,7 +228,7 @@ pub async fn apply_plugin_migrations(
             // существующей установки) — записываем миграцию как пройденную, но
             // НЕ выполняем. Боевую базу перенос таблиц к плагинам не трогает.
             let body = match m.baseline {
-                Some(table) if table_exists(&mut conn, table).await? => {
+                Some(table) if table_exists(conn, table).await? => {
                     tracing::info!(
                         "plugin migration {plugin}/{} — таблица «{table}» уже есть, отмечена как применённая",
                         m.version
@@ -152,8 +257,6 @@ pub async fn apply_plugin_migrations(
 
 /// Есть ли уже такая таблица в текущей схеме.
 async fn table_exists(conn: &mut AsyncPgConnection, table: &str) -> ApiResult<bool> {
-    use diesel_async::RunQueryDsl;
-
     #[derive(diesel::QueryableByName)]
     struct Exists {
         #[diesel(sql_type = diesel::sql_types::Bool)]

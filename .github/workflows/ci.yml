@@ -31,6 +31,18 @@ jobs:
     # Раннер переключается переменной репозитория RUNNER (Settings → Variables):
     # пусто — раннеры GitHub, `self-hosted` — свой.
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ci
+        ports:
+          - 5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
 
@@ -54,3 +66,8 @@ jobs:
 
       - name: Tests
         run: cargo test --all
+
+      - name: Проверки с PostgreSQL
+        run: cargo test --test startup -- --ignored
+        env:
+          SVOD_TEST_DATABASE_URL: postgres://postgres:ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres

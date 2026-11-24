@@ -8,17 +8,22 @@
 //! продукта — и второй продукт copy-paste'ил бы его себе. Состав плагинов,
 //! выбор хранилища и модель ролей остаются за продуктом: это и есть его
 //! содержание, а не обвязка.
+use std::time::Duration;
+
 use axum::Json;
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::http::{HeaderValue, Method, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::CookieJar;
+use diesel_async::RunQueryDsl;
 use tower_http::cors::CorsLayer;
 
 use svod_kernel::authz::caps::ADMIN;
+use svod_kernel::platform::ReadinessProbe;
 use svod_kernel::session::{COOKIE, Session};
+use svod_kernel::storage::PgPool;
 
 pub async fn healthz() -> &'static str {
     "ok"
@@ -48,8 +53,52 @@ pub async fn require_admin(
     }
 }
 
-pub async fn readyz() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "status": "ready" }))
+pub(crate) struct PostgresReadiness(pub PgPool);
+
+#[async_trait::async_trait]
+impl ReadinessProbe for PostgresReadiness {
+    async fn is_ready(&self) -> bool {
+        let Ok(mut conn) = self.0.get().await else {
+            return false;
+        };
+        diesel::sql_query("SELECT 1")
+            .execute(&mut conn)
+            .await
+            .is_ok()
+    }
+}
+
+async fn dependencies_ready(state: &svod_kernel::AppState) -> bool {
+    let mut probes = tokio::task::JoinSet::new();
+    for probe in state.readiness_probes() {
+        let probe = probe.clone();
+        probes.spawn(async move { probe.is_ready().await });
+    }
+    while let Some(result) = probes.join_next().await {
+        if !matches!(result, Ok(true)) {
+            return false;
+        }
+    }
+    true
+}
+
+pub async fn readyz(
+    State(state): State<svod_kernel::AppState>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let ready = tokio::time::timeout(Duration::from_millis(750), dependencies_ready(&state))
+        .await
+        .unwrap_or(false);
+    if ready {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ready" })),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "status": "not_ready" })),
+        )
+    }
 }
 
 /// CORS-слой. Заданы origin'ы (CSV) → ограничиваем ими и разрешаем cookie-креды
