@@ -21,7 +21,7 @@ use tower_http::cors::CorsLayer;
 
 use svod_kernel::authz::caps::ADMIN;
 use svod_kernel::platform::ReadinessProbe;
-use svod_kernel::session::{SessionUser, session_user};
+use svod_kernel::session::SessionUser;
 use svod_kernel::storage::PgPool;
 
 pub async fn healthz() -> &'static str {
@@ -31,13 +31,11 @@ pub async fn healthz() -> &'static str {
 /// Middleware: пускает к Swagger только администратора с сессией.
 /// Нет сессии → 401, иная роль → 403. Cookie приходит same-origin (за reverse-proxy
 /// фронт и API на одном домене; в dev — через vite-прокси).
-pub async fn require_admin(
-    axum::extract::State(state): axum::extract::State<svod_kernel::AppState>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let allowed = session_user(&state, req.headers(), req.extensions().get::<SessionUser>())
-        .map(|user| user.can(ADMIN));
+pub async fn require_admin(req: Request, next: Next) -> Response {
+    let allowed = req
+        .extensions()
+        .get::<SessionUser>()
+        .map(|user| user.0.can(ADMIN));
     match allowed {
         Some(true) => next.run(req).await,
         Some(false) => (

@@ -175,10 +175,7 @@ pub async fn build_app(
         Router::new().merge(SwaggerUi::new("/api/swagger").url(SPEC, api_doc))
     };
     let swagger = if cfg.prod_mode {
-        swagger.layer(middleware::from_fn_with_state(
-            state.clone(),
-            crate::http::require_admin,
-        ))
+        swagger.layer(middleware::from_fn(crate::http::require_admin))
     } else {
         swagger
     };

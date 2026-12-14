@@ -30,9 +30,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use svod_kernel::domain::access::AuthUser;
-use svod_kernel::session::{
-    ApiTokenResolver, SessionLayer, SessionUser, bearer_token, session_user,
-};
+use svod_kernel::session::{ApiTokenResolver, SessionUser, bearer_token};
 
 /// Лимит тела для сканирования. Больше — 413 (наши payload'ы малы).
 const BODY_LIMIT: usize = 1024 * 1024;
@@ -145,8 +143,8 @@ async fn current_user(
     headers: &HeaderMap,
     managed: Option<&SessionUser>,
 ) -> String {
-    if let Some(user) = session_user(state, headers, managed) {
-        return user_label(&user);
+    if let Some(user) = managed {
+        return user_label(&user.0);
     }
     if let Some(tok) = bearer_token(headers)
         && tok.starts_with("mytask_")
@@ -267,11 +265,7 @@ pub async fn access_log(
     let ip = client_ip(req.headers(), conn);
     let ua = user_agent(req.headers());
 
-    // Слой сессий уже установил личность; для legacy и API сохраняем
-    // прежний порядок: читаем токен для журнала после обработки запроса.
-    let (resp, who) = if let Some(user) = req.extensions().get::<SessionUser>()
-        && state.get::<dyn SessionLayer>().is_some()
-    {
+    let (resp, who) = if let Some(user) = req.extensions().get::<SessionUser>() {
         let who = user_label(&user.0);
         (next.run(req).await, who)
     } else {
