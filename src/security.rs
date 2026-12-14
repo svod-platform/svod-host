@@ -133,17 +133,7 @@ fn user_agent(headers: &HeaderMap) -> String {
 /// Личность из cookie-сессии (логин:роль) или гость — для security-лога.
 ///
 /// Модель ролей здесь не нужна: в журнал идут логин и ключ роли.
-/// Bearer-токен из заголовка (без префикса). None — заголовка нет или он не Bearer.
-fn bearer_token(headers: &HeaderMap) -> Option<String> {
-    let raw = headers
-        .get(axum::http::header::AUTHORIZATION)?
-        .to_str()
-        .ok()?;
-    raw.strip_prefix("Bearer ")
-        .or_else(|| raw.strip_prefix("bearer "))
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
-}
+use svod_kernel::session::bearer_token;
 
 /// Кто сделал запрос — для журнала доступа и security-логов.
 ///
@@ -165,7 +155,7 @@ async fn current_user(state: &svod_kernel::AppState, headers: &HeaderMap) -> Str
         && tok.starts_with("mytask_")
         && let Some(resolver) = state.get::<dyn svod_kernel::session::ApiTokenResolver>()
     {
-        user = resolver.resolve(&tok, model.clone()).await;
+        user = resolver.resolve(tok, model.clone()).await;
     }
     user.map(|u| format!("{}:{:?}", u.sub, u.role))
         .unwrap_or_else(|| "guest".into())

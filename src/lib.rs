@@ -146,8 +146,32 @@ pub async fn build_app(
     // Keycloak вынесен на отдельный домен.
     // Swagger UI + openapi.json. В проде (PROD_MODE) — за admin-гейтом; в dev/демо
     // открыт без входа (удобно смотреть контракт API локально).
-    let swagger = Router::new()
-        .merge(SwaggerUi::new("/api/swagger").url("/api/swagger/openapi.json", api_doc));
+    const SPEC: &str = "/api/swagger/openapi.json";
+    let swagger = if let Some(publish) = product.live_openapi() {
+        let mut doc = api_doc;
+        doc.merge(registry.openapi());
+        let base = Arc::new(doc);
+        let services = state.clone();
+        Router::new()
+            .merge(SwaggerUi::new("/api/swagger").config(utoipa_swagger_ui::Config::new([SPEC])))
+            .route(
+                SPEC,
+                get(move || {
+                    let base = base.clone();
+                    let services = services.clone();
+                    async move {
+                        let mut spec = (*base).clone();
+                        publish(&services, &mut spec);
+                        (
+                            [(axum::http::header::CACHE_CONTROL, "no-store")],
+                            axum::Json(spec),
+                        )
+                    }
+                }),
+            )
+    } else {
+        Router::new().merge(SwaggerUi::new("/api/swagger").url(SPEC, api_doc))
+    };
     let swagger = if cfg.prod_mode {
         swagger.layer(middleware::from_fn_with_state(
             state.clone(),
