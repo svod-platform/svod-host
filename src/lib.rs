@@ -28,7 +28,7 @@ use utoipa_swagger_ui::SwaggerUi;
 use svod_kernel::AppState;
 use svod_kernel::config::Config;
 use svod_kernel::product::Product;
-use svod_kernel::session::{SessionLayer, SessionLayerHost};
+use svod_kernel::session::{CurrentUser, SessionLayer, SessionLayerHost};
 
 /// Собирает роутер и адрес из конфигурации и состава продукта.
 pub async fn build_app(
@@ -149,7 +149,7 @@ pub async fn build_app(
     // Swagger UI + openapi.json. В проде (PROD_MODE) — за admin-гейтом; в dev/демо
     // открыт без входа (удобно смотреть контракт API локально).
     const SPEC: &str = "/api/swagger/openapi.json";
-    let swagger = if let Some(publish) = product.live_openapi() {
+    let swagger = if let Some(publish) = state.get::<dyn svod_kernel::plugin::LiveOpenApi>() {
         let mut doc = api_doc;
         doc.merge(registry.enabled_openapi());
         let base = Arc::new(doc);
@@ -158,19 +158,21 @@ pub async fn build_app(
             .merge(SwaggerUi::new("/api/swagger").config(utoipa_swagger_ui::Config::new([SPEC])))
             .route(
                 SPEC,
-                get(move || {
+                get(move |CurrentUser(user): CurrentUser| {
                     let base = base.clone();
                     let services = services.clone();
+                    let publish = publish.clone();
                     async move {
                         let mut spec = (*base).clone();
-                        publish(&services, &mut spec);
-                        (
-                            [(axum::http::header::CACHE_CONTROL, "no-store")],
+                        publish.extend(&services, &user, &mut spec).await?;
+                        Ok::<_, svod_kernel::error::AppError>((
+                            [(axum::http::header::CACHE_CONTROL, "private, no-store")],
                             axum::Json(spec),
-                        )
+                        ))
                     }
                 }),
             )
+            .with_state(state.clone())
     } else {
         Router::new().merge(SwaggerUi::new("/api/swagger").url(SPEC, api_doc))
     };
