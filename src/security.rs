@@ -290,7 +290,7 @@ mod tests {
 
     /// Сигнатуры в АДРЕСЕ по-прежнему отклоняются: там им взяться неоткуда.
     #[test]
-    fn совпадение_в_адресе_отклоняет_запрос() {
+    fn url_match_rejects_request() {
         let hit = detect("/api/v1/files/../../etc/passwd");
         assert!(hit.is_some(), "обход каталога в адресе распознан");
         assert_eq!(verdict(hit, None), Verdict::Reject("path_traversal"));
@@ -299,7 +299,7 @@ mod tests {
     /// Совпадение в ТЕЛЕ только наблюдаем. Это и есть суть правки: до неё
     /// сообщение со словами «файл ../src/main.rs» отправить было нельзя.
     #[test]
-    fn совпадение_в_теле_только_наблюдаем() {
+    fn body_match_is_reported_without_rejecting_request() {
         for text in [
             "смотри файл ../src/main.rs",
             "выполни TOK=$(cat secret)",
@@ -318,14 +318,14 @@ mod tests {
 
     /// Мирный текст не трогаем вовсе.
     #[test]
-    fn обычный_текст_проходит_без_отметок() {
+    fn plain_text_is_not_flagged() {
         assert_eq!(detect("Проверил замер на GPU, всё сходится"), None);
         assert_eq!(verdict(None, None), Verdict::Pass);
     }
 
     /// Адрес важнее тела: если совпало и там и там, отказ по адресу.
     #[test]
-    fn адрес_важнее_тела() {
+    fn url_match_takes_precedence_over_body_match() {
         assert_eq!(
             verdict(Some("xss"), Some("sqli")),
             Verdict::Reject("xss"),

@@ -162,7 +162,7 @@ impl ReadinessProbe for FlagProbe {
 }
 
 #[tokio::test]
-async fn сборка_без_postgres_использует_пробы_плагинов() -> anyhow::Result<()> {
+async fn startup_without_postgres_uses_plugin_probes() -> anyhow::Result<()> {
     let check = Arc::new(FlagProbe(AtomicBool::new(true)));
     let product = TestProduct {
         storage_mode: StorageMode::PluginManaged,
@@ -192,7 +192,7 @@ async fn сборка_без_postgres_использует_пробы_плаги
 }
 
 #[tokio::test]
-async fn сборка_без_postgres_отклоняет_зависимости_и_миграции_хоста() -> anyhow::Result<()> {
+async fn startup_without_postgres_rejects_host_storage_and_migrations() -> anyhow::Result<()> {
     let mut product = TestProduct {
         storage_mode: StorageMode::PluginManaged,
         ..TestProduct::default()
@@ -238,7 +238,7 @@ async fn сборка_без_postgres_отклоняет_зависимости_
 }
 
 #[tokio::test]
-async fn несовместимый_плагин_обнаруживается_до_проверки_хранилища() -> anyhow::Result<()> {
+async fn incompatible_plugin_is_rejected_before_storage_checks() -> anyhow::Result<()> {
     let err = build_app(
         config(true),
         &TestProduct {
@@ -261,7 +261,7 @@ async fn несовместимый_плагин_обнаруживается_д
 }
 
 #[tokio::test]
-async fn совместимый_плагин_запускается_в_режиме_в_памяти() -> anyhow::Result<()> {
+async fn compatible_plugin_starts_in_memory() -> anyhow::Result<()> {
     let cfg = config(false);
     let bind_addr = cfg.bind_addr;
     let (app, addr) = build_app(
@@ -282,7 +282,7 @@ async fn совместимый_плагин_запускается_в_режи�
 }
 
 #[tokio::test]
-async fn зависшее_подключение_к_базе_даёт_503() -> anyhow::Result<()> {
+async fn stalled_database_connection_returns_503() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mut cfg = config(true);
     cfg.database_url = Some(format!(
@@ -307,7 +307,7 @@ async fn зависшее_подключение_к_базе_даёт_503() -> a
 
 #[tokio::test]
 #[ignore = "требуется SVOD_TEST_DATABASE_URL с правом создать тестовую БД"]
-async fn готовность_следит_за_postgres_а_живость_работает_без_него() -> anyhow::Result<()> {
+async fn readiness_depends_on_postgres_but_liveness_does_not() -> anyhow::Result<()> {
     use diesel_async::{AsyncConnection, AsyncPgConnection, SimpleAsyncConnection};
 
     let url = std::env::var("SVOD_TEST_DATABASE_URL").context("адрес тестовой PostgreSQL")?;
@@ -363,7 +363,7 @@ async fn готовность_следит_за_postgres_а_живость_ра�
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "требуется SVOD_TEST_DATABASE_URL для тестовой PostgreSQL"]
-async fn параллельный_запуск_применяет_каждую_миграцию_один_раз() -> anyhow::Result<()> {
+async fn concurrent_startup_applies_each_migration_once() -> anyhow::Result<()> {
     use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 
     const PLUGIN_MIGRATIONS: &[Migration] = &[Migration::new(
