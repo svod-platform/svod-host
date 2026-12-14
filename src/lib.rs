@@ -151,7 +151,7 @@ pub async fn build_app(
     const SPEC: &str = "/api/swagger/openapi.json";
     let swagger = if let Some(publish) = product.live_openapi() {
         let mut doc = api_doc;
-        doc.merge(registry.openapi());
+        doc.merge(registry.enabled_openapi());
         let base = Arc::new(doc);
         let services = state.clone();
         Router::new()
