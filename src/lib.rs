@@ -28,6 +28,7 @@ use utoipa_swagger_ui::SwaggerUi;
 use svod_kernel::AppState;
 use svod_kernel::config::Config;
 use svod_kernel::product::Product;
+use svod_kernel::session::{SessionLayer, SessionLayerHost};
 
 /// Собирает роутер и адрес из конфигурации и состава продукта.
 pub async fn build_app(
@@ -110,6 +111,7 @@ pub async fn build_app(
     // Схема полей продукта — служба, а не глобал: её берут из реестра и
     // хранилище (нормализация продуктовых полей), и обработчики каталога.
     platform.provide::<svod_kernel::domain::schema::ObjectSchema>(Arc::new(product.schema()));
+    platform.provide::<SessionLayerHost>(Arc::new(SessionLayerHost));
     registry.provide_ports_all(&mut platform).await?;
 
     // Манифесты сверяются с реальностью ДО подключения швов и раздачи настроек:
@@ -200,9 +202,7 @@ pub async fn build_app(
         )
         .nest("/api/v1", api_v1)
         .merge(swagger)
-        // Безопасность + логирование: детект инъекций (внутри) и access-log
-        // (снаружи — логирует и отклонённые запросы). Слои применяются bottom-up,
-        // поэтому access_log добавлен последним → он самый внешний.
+        // access_log снаружи inject_guard: в журнал попадают и его отказы.
         // Оповещение об изменениях (live): внутри защиты — до шины доходят только
         // запросы, прошедшие проверку, и только успешные.
         .layer(middleware::from_fn_with_state(
@@ -216,8 +216,19 @@ pub async fn build_app(
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::security::access_log,
+        ));
+
+    // Управляемая сессия нужна журналам и admin-гейту Swagger. CORS и trace
+    // остаются снаружи: preflight не требует сессии, а trace видит и отказы слоя.
+    let (app, cors_headers) = match state.get::<dyn SessionLayer>() {
+        Some(layer) => (layer.wrap(app, &state), layer.request_headers()),
+        None => (app, Vec::new()),
+    };
+    let app = app
+        .layer(crate::http::build_cors_with_headers(
+            cfg.cors_allowed_origins.as_deref(),
+            cors_headers,
         ))
-        .layer(crate::http::build_cors(cfg.cors_allowed_origins.as_deref()))
         .layer(TraceLayer::new_for_http());
 
     Ok((app, cfg.bind_addr))

@@ -29,7 +29,10 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use axum_extra::extract::cookie::CookieJar;
+use svod_kernel::domain::access::AuthUser;
+use svod_kernel::session::{
+    ApiTokenResolver, SessionLayer, SessionUser, bearer_token, session_user,
+};
 
 /// Лимит тела для сканирования. Больше — 413 (наши payload'ы малы).
 const BODY_LIMIT: usize = 1024 * 1024;
@@ -130,35 +133,31 @@ fn user_agent(headers: &HeaderMap) -> String {
         .collect()
 }
 
-/// Личность из cookie-сессии (логин:роль) или гость — для security-лога.
-///
-/// Модель ролей здесь не нужна: в журнал идут логин и ключ роли.
-use svod_kernel::session::bearer_token;
+fn user_label(user: &AuthUser) -> String {
+    format!("{}:{:?}", user.sub, user.role)
+}
 
 /// Кто сделал запрос — для журнала доступа и security-логов.
 ///
-/// Порядок тот же, что у штатного экстрактора: cookie-сессия, затем
-/// долгоживущий API-токен. Без второй ветки действия агентов и интеграций
-/// (`mytask_*`) писались в журнал как `guest`, хотя выполнялись с правами
-/// владельца токена — по логам нельзя было понять, кто менял данные.
-async fn current_user(state: &svod_kernel::AppState, headers: &HeaderMap) -> String {
-    let model = state.get::<svod_kernel::authz::RoleModel>();
-    let jar = CookieJar::from_headers(headers);
-    let mut user = state
-        .get::<dyn svod_kernel::session::Session>()
-        .and_then(|session| {
-            jar.get(svod_kernel::session::COOKIE)
-                .and_then(|c| session.decode(c.value(), model.clone()))
-        });
-    if user.is_none()
-        && let Some(tok) = bearer_token(headers)
-        && tok.starts_with("mytask_")
-        && let Some(resolver) = state.get::<dyn svod_kernel::session::ApiTokenResolver>()
-    {
-        user = resolver.resolve(tok, model.clone()).await;
+/// Сначала сессия, затем долгоживущий API-токен (`mytask_*`).
+async fn current_user(
+    state: &svod_kernel::AppState,
+    headers: &HeaderMap,
+    managed: Option<&SessionUser>,
+) -> String {
+    if let Some(user) = session_user(state, headers, managed) {
+        return user_label(&user);
     }
-    user.map(|u| format!("{}:{:?}", u.sub, u.role))
-        .unwrap_or_else(|| "guest".into())
+    if let Some(tok) = bearer_token(headers)
+        && tok.starts_with("mytask_")
+        && let Some(resolver) = state.get::<dyn ApiTokenResolver>()
+        && let Some(user) = resolver
+            .resolve(tok, state.get::<svod_kernel::authz::RoleModel>())
+            .await
+    {
+        return user_label(&user);
+    }
+    "guest".into()
 }
 
 /// Middleware: детект инъекций. При срабатывании — security-лог + 400.
@@ -169,7 +168,6 @@ pub async fn inject_guard(
 ) -> Response {
     let method = req.method().clone();
     let uri = req.uri().clone();
-    let headers = req.headers().clone();
     let conn = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -186,7 +184,8 @@ pub async fn inject_guard(
     // Их бессмысленно сканировать на текстовые инъекции, а буфер скана (1 МБ)
     // резал 413 любой файл крупнее мегабайта. Пропускаем — файлы едут в приватное
     // хранилище, а не в SQL/HTML.
-    let is_multipart = headers
+    let is_multipart = req
+        .headers()
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|v| v.to_ascii_lowercase().starts_with("multipart/form-data"))
@@ -218,7 +217,7 @@ pub async fn inject_guard(
                 Request::from_parts(parts, Body::from(bytes))
             }
             Err(_) => {
-                tracing::warn!(target: "security", ip = %client_ip(&headers, conn), "request body exceeds scan limit");
+                tracing::warn!(target: "security", ip = %client_ip(&parts.headers, conn), "request body exceeds scan limit");
                 return StatusCode::PAYLOAD_TOO_LARGE.into_response();
             }
         }
@@ -227,13 +226,14 @@ pub async fn inject_guard(
     };
 
     if let Verdict::Reject(category) = verdict(hit, None) {
-        let who = current_user(&state, &headers).await;
+        let headers = req.headers();
+        let who = current_user(&state, headers, req.extensions().get::<SessionUser>()).await;
         tracing::warn!(
             target: "security",
             category,
             user = %who,
-            ip = %client_ip(&headers, conn),
-            ua = %user_agent(&headers),
+            ip = %client_ip(headers, conn),
+            ua = %user_agent(headers),
             method = %method,
             path = %uri.path(),
             "injection attempt detected — request rejected"
@@ -259,16 +259,26 @@ pub async fn access_log(
     let start = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
-    let headers = req.headers().clone();
     let conn = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
     let req_id = uuid::Uuid::new_v4().simple().to_string();
+    let ip = client_ip(req.headers(), conn);
+    let ua = user_agent(req.headers());
 
-    let resp = next.run(req).await;
-
-    let who = current_user(&state, &headers).await;
+    // Слой сессий уже установил личность; для legacy и API сохраняем
+    // прежний порядок: читаем токен для журнала после обработки запроса.
+    let (resp, who) = if let Some(user) = req.extensions().get::<SessionUser>()
+        && state.get::<dyn SessionLayer>().is_some()
+    {
+        let who = user_label(&user.0);
+        (next.run(req).await, who)
+    } else {
+        let headers = req.headers().clone();
+        let resp = next.run(req).await;
+        (resp, current_user(&state, &headers, None).await)
+    };
     tracing::info!(
         target: "access",
         req_id = %req_id,
@@ -276,9 +286,9 @@ pub async fn access_log(
         path = %path,
         status = resp.status().as_u16(),
         ms = start.elapsed().as_millis() as u64,
-        ip = %client_ip(&headers, conn),
+        ip = %ip,
         user = %who,
-        ua = %user_agent(&headers),
+        ua = %ua,
         "request"
     );
     resp

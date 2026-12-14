@@ -8,7 +8,7 @@ edition = "2024"
 # журнала, гейт Swagger, миграции и пул. Всё, что одинаково у любого продукта на
 # axum, — чтобы второй продукт не копировал восемьсот строк.
 [dependencies]
-svod-kernel = { version = "0.4", registry = "hse-t1-fkn" }
+svod-kernel = { version = "0.4", path = "../svod-kernel" }
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
