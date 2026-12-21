@@ -1,8 +1,10 @@
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 
+use anyhow::Context;
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -134,7 +136,7 @@ impl Plugin for TestPlugin {
 fn config(prod_mode: bool) -> Config {
     Config {
         product: "startup-test".into(),
-        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         database_url: None,
         db_pool_max_size: None,
         redis_url: None,
@@ -145,11 +147,9 @@ fn config(prod_mode: bool) -> Config {
     }
 }
 
-async fn probe(app: &Router, path: &str) -> Response {
-    app.clone()
-        .oneshot(Request::get(path).body(Body::empty()).unwrap())
-        .await
-        .unwrap()
+async fn probe(app: &Router, path: &str) -> anyhow::Result<Response> {
+    let request = Request::get(path).body(Body::empty())?;
+    Ok(app.clone().oneshot(request).await?)
 }
 
 struct FlagProbe(AtomicBool);
@@ -162,7 +162,7 @@ impl ReadinessProbe for FlagProbe {
 }
 
 #[tokio::test]
-async fn сборка_без_postgres_использует_пробы_плагинов() {
+async fn startup_without_postgres_uses_plugin_probes() -> anyhow::Result<()> {
     let check = Arc::new(FlagProbe(AtomicBool::new(true)));
     let product = TestProduct {
         storage_mode: StorageMode::PluginManaged,
@@ -177,22 +177,22 @@ async fn сборка_без_postgres_использует_пробы_плаги
         None,
         utoipa::openapi::OpenApiBuilder::new().build(),
     )
-    .await
-    .unwrap();
+    .await?;
 
-    assert_eq!(probe(&app, "/readyz").await.status(), StatusCode::OK);
+    assert_eq!(probe(&app, "/readyz").await?.status(), StatusCode::OK);
     check.0.store(false, Ordering::SeqCst);
     assert_eq!(
-        probe(&app, "/readyz").await.status(),
+        probe(&app, "/readyz").await?.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    assert_eq!(probe(&app, "/healthz").await.status(), StatusCode::OK);
+    assert_eq!(probe(&app, "/healthz").await?.status(), StatusCode::OK);
     check.0.store(true, Ordering::SeqCst);
-    assert_eq!(probe(&app, "/readyz").await.status(), StatusCode::OK);
+    assert_eq!(probe(&app, "/readyz").await?.status(), StatusCode::OK);
+    Ok(())
 }
 
 #[tokio::test]
-async fn сборка_без_postgres_отклоняет_зависимости_и_миграции_хоста() {
+async fn startup_without_postgres_rejects_host_storage_and_migrations() -> anyhow::Result<()> {
     let mut product = TestProduct {
         storage_mode: StorageMode::PluginManaged,
         ..TestProduct::default()
@@ -212,7 +212,8 @@ async fn сборка_без_postgres_отклоняет_зависимости_
             utoipa::openapi::OpenApiBuilder::new().build(),
         )
         .await
-        .unwrap_err();
+        .err()
+        .with_context(|| format!("ожидалась ошибка: {expected}"))?;
         assert!(err.to_string().contains(expected), "{err}");
     }
     product.requires_host_storage = false;
@@ -226,16 +227,18 @@ async fn сборка_без_postgres_отклоняет_зависимости_
         utoipa::openapi::OpenApiBuilder::new().build(),
     )
     .await
-    .unwrap_err();
+    .err()
+    .context("сборка приняла SQL-миграции плагина")?;
     assert!(
         err.to_string()
             .contains("плагин «probe» передал хосту SQL-миграции"),
         "{err}"
     );
+    Ok(())
 }
 
 #[tokio::test]
-async fn несовместимый_плагин_обнаруживается_до_проверки_хранилища() {
+async fn incompatible_plugin_is_rejected_before_storage_checks() -> anyhow::Result<()> {
     let err = build_app(
         config(true),
         &TestProduct {
@@ -247,16 +250,18 @@ async fn несовместимый_плагин_обнаруживается_д
         utoipa::openapi::OpenApiBuilder::new().build(),
     )
     .await
-    .unwrap_err();
+    .err()
+    .context("сборка приняла несовместимый плагин")?;
 
     assert!(
         err.to_string().contains("«probe» 0.1.0 требует ядро"),
         "{err}"
     );
+    Ok(())
 }
 
 #[tokio::test]
-async fn совместимый_плагин_запускается_в_режиме_в_памяти() {
+async fn compatible_plugin_starts_in_memory() -> anyhow::Result<()> {
     let cfg = config(false);
     let bind_addr = cfg.bind_addr;
     let (app, addr) = build_app(
@@ -266,23 +271,23 @@ async fn совместимый_плагин_запускается_в_режи�
         None,
         utoipa::openapi::OpenApiBuilder::new().build(),
     )
-    .await
-    .unwrap();
+    .await?;
 
     assert_eq!(addr, bind_addr);
-    let response = probe(&app, "/readyz").await;
+    let response = probe(&app, "/readyz").await?;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    let body = to_bytes(response.into_body(), 1024).await?;
     assert_eq!(body.as_ref(), br#"{"status":"ready"}"#);
+    Ok(())
 }
 
 #[tokio::test]
-async fn зависшее_подключение_к_базе_даёт_503() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+async fn stalled_database_connection_returns_503() -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mut cfg = config(true);
     cfg.database_url = Some(format!(
         "postgres://postgres@{}/test",
-        listener.local_addr().unwrap()
+        listener.local_addr()?
     ));
     let (app, _) = build_app(
         cfg,
@@ -291,29 +296,28 @@ async fn зависшее_подключение_к_базе_даёт_503() {
         None,
         utoipa::openapi::OpenApiBuilder::new().build(),
     )
-    .await
-    .unwrap();
+    .await?;
 
     let response = tokio::time::timeout(std::time::Duration::from_secs(3), probe(&app, "/readyz"))
         .await
-        .expect("проба готовности завершилась по своему тайм-ауту");
+        .context("проба готовности завершилась по своему тайм-ауту")??;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore = "требуется SVOD_TEST_DATABASE_URL с правом создать тестовую БД"]
-async fn готовность_следит_за_postgres_а_живость_работает_без_него() {
+async fn readiness_depends_on_postgres_but_liveness_does_not() -> anyhow::Result<()> {
     use diesel_async::{AsyncConnection, AsyncPgConnection, SimpleAsyncConnection};
 
-    let url = std::env::var("SVOD_TEST_DATABASE_URL").expect("адрес тестовой PostgreSQL");
-    let mut control = AsyncPgConnection::establish(&url).await.unwrap();
+    let url = std::env::var("SVOD_TEST_DATABASE_URL").context("адрес тестовой PostgreSQL")?;
+    let mut control = AsyncPgConnection::establish(&url).await?;
     let name = format!("svod_ready_{}", uuid::Uuid::new_v4().simple());
     control
         .batch_execute(&format!("CREATE DATABASE {name}"))
-        .await
-        .unwrap();
+        .await?;
     let (base, query) = url.split_once('?').unwrap_or((&url, ""));
-    let (server, _) = base.rsplit_once('/').expect("URL с именем базы");
+    let (server, _) = base.rsplit_once('/').context("URL с именем базы")?;
     let mut cfg = config(true);
     cfg.database_url = Some(format!(
         "{server}/{name}{}",
@@ -330,51 +334,46 @@ async fn готовность_следит_за_postgres_а_живость_ра�
         None,
         utoipa::openapi::OpenApiBuilder::new().build(),
     )
-    .await
-    .unwrap();
+    .await?;
 
-    let initial = probe(&app, "/readyz").await.status();
+    let initial = probe(&app, "/readyz").await?.status();
     control
         .batch_execute(&format!(
             "ALTER DATABASE {name} ALLOW_CONNECTIONS false;
              SELECT pg_terminate_backend(pid, 2000) FROM pg_stat_activity WHERE datname = '{name}';"
         ))
-        .await
-        .unwrap();
-    let unavailable = probe(&app, "/readyz").await.status();
-    let alive = probe(&app, "/healthz").await.status();
+        .await?;
+    let unavailable = probe(&app, "/readyz").await?.status();
+    let alive = probe(&app, "/healthz").await?.status();
     control
         .batch_execute(&format!("ALTER DATABASE {name} ALLOW_CONNECTIONS true"))
-        .await
-        .unwrap();
-    let recovered = probe(&app, "/readyz").await.status();
+        .await?;
+    let recovered = probe(&app, "/readyz").await?.status();
     drop(app);
     control
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
-        .await
-        .unwrap();
+        .await?;
 
     assert_eq!(initial, StatusCode::OK);
     assert_eq!(unavailable, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(alive, StatusCode::OK);
     assert_eq!(recovered, StatusCode::OK);
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "требуется SVOD_TEST_DATABASE_URL для тестовой PostgreSQL"]
-async fn параллельный_запуск_применяет_каждую_миграцию_один_раз() {
+async fn concurrent_startup_applies_each_migration_once() -> anyhow::Result<()> {
     use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 
     const PLUGIN_MIGRATIONS: &[Migration] = &[Migration::new(
         "01",
         "SELECT pg_sleep(0.3); INSERT INTO migration_probe VALUES ('plugin')",
     )];
-    let url = std::env::var("SVOD_TEST_DATABASE_URL").expect("адрес тестовой PostgreSQL");
-    let mut db = AsyncPgConnection::establish(&url).await.unwrap();
+    let url = std::env::var("SVOD_TEST_DATABASE_URL").context("адрес тестовой PostgreSQL")?;
+    let mut db = AsyncPgConnection::establish(&url).await?;
     let schema = format!("svod_test_{}", uuid::Uuid::new_v4().simple());
-    db.batch_execute(&format!("CREATE SCHEMA {schema}"))
-        .await
-        .unwrap();
+    db.batch_execute(&format!("CREATE SCHEMA {schema}")).await?;
     let sep = if url.contains('?') { '&' } else { '?' };
     let url = format!("{url}{sep}options=-csearch_path%3D{schema}");
     let mut cfg = config(true);
@@ -396,9 +395,9 @@ async fn параллельный_запуск_применяет_каждую_�
         tokio::join!(start(), start())
     })
     .await
-    .expect("два запуска завершились");
-    let _ = first.expect("первый запуск");
-    let _ = second.expect("второй запуск");
+    .context("два запуска завершились")?;
+    drop(first.context("первый запуск")?);
+    drop(second.context("второй запуск")?);
 
     const BROKEN: &[Migration] = &[Migration::new(
         "02",
@@ -410,7 +409,8 @@ async fn параллельный_запуск_применяет_каждую_�
     )];
     let failed = svod_host::storage::apply_plugin_migrations(&url, &[("probe", BROKEN)])
         .await
-        .unwrap_err();
+        .err()
+        .context("ошибочная миграция завершилась успешно")?;
     assert!(failed.to_string().contains("probe/02"), "{failed}");
     let sets = [("probe", RETRY)];
     let retry = || svod_host::storage::apply_plugin_migrations(&url, &sets);
@@ -418,8 +418,8 @@ async fn параллельный_запуск_применяет_каждую_�
         tokio::join!(retry(), retry())
     })
     .await
-    .expect("повторные запуски не зависли на блокировке");
-    let mut counts = [first.unwrap(), second.unwrap()];
+    .context("повторные запуски не зависли на блокировке")?;
+    let mut counts = [first?, second?];
     counts.sort();
     assert_eq!(counts, [0, 1]);
 
@@ -432,13 +432,12 @@ async fn параллельный_запуск_применяет_каждую_�
         "SELECT step FROM {schema}.migration_probe ORDER BY step"
     ))
     .load::<Step>(&mut db)
-    .await
-    .unwrap()
+    .await?
     .into_iter()
     .map(|row| row.step)
     .collect::<Vec<_>>();
     db.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(steps, ["plugin", "product", "retry"]);
+    Ok(())
 }

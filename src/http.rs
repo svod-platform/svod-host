@@ -13,38 +13,32 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
-use axum::http::{HeaderValue, Method, header};
+use axum::http::{HeaderName, HeaderValue, Method, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum_extra::extract::cookie::CookieJar;
 use diesel_async::RunQueryDsl;
 use tower_http::cors::CorsLayer;
 
 use svod_kernel::authz::caps::ADMIN;
 use svod_kernel::platform::ReadinessProbe;
-use svod_kernel::session::{COOKIE, Session};
+use svod_kernel::session::SessionUser;
 use svod_kernel::storage::PgPool;
 
 pub async fn healthz() -> &'static str {
     "ok"
 }
 
-/// Middleware: пускает к Swagger только администратора (по cookie/JWT).
+/// Middleware: пускает к Swagger только администратора с сессией.
 /// Нет сессии → 401, иная роль → 403. Cookie приходит same-origin (за reverse-proxy
 /// фронт и API на одном домене; в dev — через vite-прокси).
-pub async fn require_admin(
-    axum::extract::State(state): axum::extract::State<svod_kernel::AppState>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let jar = CookieJar::from_headers(req.headers());
-    let user = state.get::<dyn Session>().and_then(|session| {
-        jar.get(COOKIE)
-            .and_then(|c| session.decode(c.value(), state.get::<svod_kernel::authz::RoleModel>()))
-    });
-    match user {
-        Some(u) if u.can(ADMIN) => next.run(req).await,
-        Some(_) => (
+pub async fn require_admin(req: Request, next: Next) -> Response {
+    let allowed = req
+        .extensions()
+        .get::<SessionUser>()
+        .map(|user| user.0.can(ADMIN));
+    match allowed {
+        Some(true) => next.run(req).await,
+        Some(false) => (
             StatusCode::FORBIDDEN,
             "Swagger доступен только администратору",
         )
@@ -105,6 +99,13 @@ pub async fn readyz(
 /// (явные методы/заголовки, т.к. wildcard несовместим с credentials). Не заданы →
 /// проницаемый CORS для dev.
 pub fn build_cors(allowed_origins: Option<&str>) -> CorsLayer {
+    build_cors_with_headers(allowed_origins, Vec::new())
+}
+
+pub(crate) fn build_cors_with_headers(
+    allowed_origins: Option<&str>,
+    mut extra_headers: Vec<HeaderName>,
+) -> CorsLayer {
     match allowed_origins {
         Some(csv) => {
             let origins: Vec<HeaderValue> = csv
@@ -113,6 +114,11 @@ pub fn build_cors(allowed_origins: Option<&str>) -> CorsLayer {
                 .filter(|s| !s.is_empty())
                 .filter_map(|s| s.parse().ok())
                 .collect();
+            for name in [header::CONTENT_TYPE, header::AUTHORIZATION] {
+                if !extra_headers.contains(&name) {
+                    extra_headers.push(name);
+                }
+            }
             CorsLayer::new()
                 .allow_origin(origins)
                 .allow_methods([
@@ -123,9 +129,56 @@ pub fn build_cors(allowed_origins: Option<&str>) -> CorsLayer {
                     Method::DELETE,
                     Method::OPTIONS,
                 ])
-                .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
+                .allow_headers(extra_headers)
                 .allow_credentials(true)
         }
         None => CorsLayer::permissive(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{Router, body::Body, http::Request, routing::get};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn restricted_cors_adds_session_header() -> anyhow::Result<()> {
+        const ORIGIN: &str = "https://app.example";
+        let session_header = HeaderName::from_static("x-csrf-token");
+        for (cors, allow_session_header) in [
+            (build_cors(Some(ORIGIN)), false),
+            (
+                build_cors_with_headers(Some(ORIGIN), vec![session_header.clone()]),
+                true,
+            ),
+        ] {
+            let app = Router::new().route("/", get(|| async {})).layer(cors);
+            let request = Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/")
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .header(
+                    header::ACCESS_CONTROL_REQUEST_HEADERS,
+                    "content-type,authorization,x-csrf-token",
+                )
+                .body(Body::empty())?;
+            let response = app.oneshot(request).await?;
+            let headers = response.headers();
+            let get = |name| headers.get(name).and_then(|v| v.to_str().ok());
+            assert_eq!(get(header::ACCESS_CONTROL_ALLOW_ORIGIN), Some(ORIGIN));
+            assert_eq!(get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS), Some("true"));
+            let allows = |name: &HeaderName| {
+                get(header::ACCESS_CONTROL_ALLOW_HEADERS).is_some_and(|values| {
+                    values.split(',').any(|value| value.trim() == name.as_str())
+                })
+            };
+            assert!(allows(&header::CONTENT_TYPE));
+            assert!(allows(&header::AUTHORIZATION));
+            assert_eq!(allows(&session_header), allow_session_header);
+        }
+        Ok(())
     }
 }

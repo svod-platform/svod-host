@@ -29,7 +29,8 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use axum_extra::extract::cookie::CookieJar;
+use svod_kernel::domain::access::AuthUser;
+use svod_kernel::session::{ApiTokenResolver, SessionUser, bearer_token};
 
 /// Лимит тела для сканирования. Больше — 413 (наши payload'ы малы).
 const BODY_LIMIT: usize = 1024 * 1024;
@@ -130,45 +131,31 @@ fn user_agent(headers: &HeaderMap) -> String {
         .collect()
 }
 
-/// Личность из cookie-сессии (логин:роль) или гость — для security-лога.
-///
-/// Модель ролей здесь не нужна: в журнал идут логин и ключ роли.
-/// Bearer-токен из заголовка (без префикса). None — заголовка нет или он не Bearer.
-fn bearer_token(headers: &HeaderMap) -> Option<String> {
-    let raw = headers
-        .get(axum::http::header::AUTHORIZATION)?
-        .to_str()
-        .ok()?;
-    raw.strip_prefix("Bearer ")
-        .or_else(|| raw.strip_prefix("bearer "))
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
+fn user_label(user: &AuthUser) -> String {
+    format!("{}:{:?}", user.sub, user.role)
 }
 
 /// Кто сделал запрос — для журнала доступа и security-логов.
 ///
-/// Порядок тот же, что у штатного экстрактора: cookie-сессия, затем
-/// долгоживущий API-токен. Без второй ветки действия агентов и интеграций
-/// (`mytask_*`) писались в журнал как `guest`, хотя выполнялись с правами
-/// владельца токена — по логам нельзя было понять, кто менял данные.
-async fn current_user(state: &svod_kernel::AppState, headers: &HeaderMap) -> String {
-    let model = state.get::<svod_kernel::authz::RoleModel>();
-    let jar = CookieJar::from_headers(headers);
-    let mut user = state
-        .get::<dyn svod_kernel::session::Session>()
-        .and_then(|session| {
-            jar.get(svod_kernel::session::COOKIE)
-                .and_then(|c| session.decode(c.value(), model.clone()))
-        });
-    if user.is_none()
-        && let Some(tok) = bearer_token(headers)
-        && tok.starts_with("mytask_")
-        && let Some(resolver) = state.get::<dyn svod_kernel::session::ApiTokenResolver>()
-    {
-        user = resolver.resolve(&tok, model.clone()).await;
+/// Сначала сессия, затем долгоживущий API-токен (`mytask_*`).
+async fn current_user(
+    state: &svod_kernel::AppState,
+    headers: &HeaderMap,
+    managed: Option<&SessionUser>,
+) -> String {
+    if let Some(user) = managed {
+        return user_label(&user.0);
     }
-    user.map(|u| format!("{}:{:?}", u.sub, u.role))
-        .unwrap_or_else(|| "guest".into())
+    if let Some(tok) = bearer_token(headers)
+        && tok.starts_with("mytask_")
+        && let Some(resolver) = state.get::<dyn ApiTokenResolver>()
+        && let Some(user) = resolver
+            .resolve(tok, state.get::<svod_kernel::authz::RoleModel>())
+            .await
+    {
+        return user_label(&user);
+    }
+    "guest".into()
 }
 
 /// Middleware: детект инъекций. При срабатывании — security-лог + 400.
@@ -179,7 +166,6 @@ pub async fn inject_guard(
 ) -> Response {
     let method = req.method().clone();
     let uri = req.uri().clone();
-    let headers = req.headers().clone();
     let conn = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -196,7 +182,8 @@ pub async fn inject_guard(
     // Их бессмысленно сканировать на текстовые инъекции, а буфер скана (1 МБ)
     // резал 413 любой файл крупнее мегабайта. Пропускаем — файлы едут в приватное
     // хранилище, а не в SQL/HTML.
-    let is_multipart = headers
+    let is_multipart = req
+        .headers()
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|v| v.to_ascii_lowercase().starts_with("multipart/form-data"))
@@ -228,7 +215,7 @@ pub async fn inject_guard(
                 Request::from_parts(parts, Body::from(bytes))
             }
             Err(_) => {
-                tracing::warn!(target: "security", ip = %client_ip(&headers, conn), "request body exceeds scan limit");
+                tracing::warn!(target: "security", ip = %client_ip(&parts.headers, conn), "request body exceeds scan limit");
                 return StatusCode::PAYLOAD_TOO_LARGE.into_response();
             }
         }
@@ -237,13 +224,14 @@ pub async fn inject_guard(
     };
 
     if let Verdict::Reject(category) = verdict(hit, None) {
-        let who = current_user(&state, &headers).await;
+        let headers = req.headers();
+        let who = current_user(&state, headers, req.extensions().get::<SessionUser>()).await;
         tracing::warn!(
             target: "security",
             category,
             user = %who,
-            ip = %client_ip(&headers, conn),
-            ua = %user_agent(&headers),
+            ip = %client_ip(headers, conn),
+            ua = %user_agent(headers),
             method = %method,
             path = %uri.path(),
             "injection attempt detected — request rejected"
@@ -269,16 +257,22 @@ pub async fn access_log(
     let start = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
-    let headers = req.headers().clone();
     let conn = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
     let req_id = uuid::Uuid::new_v4().simple().to_string();
+    let ip = client_ip(req.headers(), conn);
+    let ua = user_agent(req.headers());
 
-    let resp = next.run(req).await;
-
-    let who = current_user(&state, &headers).await;
+    let (resp, who) = if let Some(user) = req.extensions().get::<SessionUser>() {
+        let who = user_label(&user.0);
+        (next.run(req).await, who)
+    } else {
+        let headers = req.headers().clone();
+        let resp = next.run(req).await;
+        (resp, current_user(&state, &headers, None).await)
+    };
     tracing::info!(
         target: "access",
         req_id = %req_id,
@@ -286,9 +280,9 @@ pub async fn access_log(
         path = %path,
         status = resp.status().as_u16(),
         ms = start.elapsed().as_millis() as u64,
-        ip = %client_ip(&headers, conn),
+        ip = %ip,
         user = %who,
-        ua = %user_agent(&headers),
+        ua = %ua,
         "request"
     );
     resp
@@ -300,7 +294,7 @@ mod tests {
 
     /// Сигнатуры в АДРЕСЕ по-прежнему отклоняются: там им взяться неоткуда.
     #[test]
-    fn совпадение_в_адресе_отклоняет_запрос() {
+    fn url_match_rejects_request() {
         let hit = detect("/api/v1/files/../../etc/passwd");
         assert!(hit.is_some(), "обход каталога в адресе распознан");
         assert_eq!(verdict(hit, None), Verdict::Reject("path_traversal"));
@@ -309,7 +303,7 @@ mod tests {
     /// Совпадение в ТЕЛЕ только наблюдаем. Это и есть суть правки: до неё
     /// сообщение со словами «файл ../src/main.rs» отправить было нельзя.
     #[test]
-    fn совпадение_в_теле_только_наблюдаем() {
+    fn body_match_is_reported_without_rejecting_request() {
         for text in [
             "смотри файл ../src/main.rs",
             "выполни TOK=$(cat secret)",
@@ -328,14 +322,14 @@ mod tests {
 
     /// Мирный текст не трогаем вовсе.
     #[test]
-    fn обычный_текст_проходит_без_отметок() {
+    fn plain_text_is_not_flagged() {
         assert_eq!(detect("Проверил замер на GPU, всё сходится"), None);
         assert_eq!(verdict(None, None), Verdict::Pass);
     }
 
     /// Адрес важнее тела: если совпало и там и там, отказ по адресу.
     #[test]
-    fn адрес_важнее_тела() {
+    fn url_match_takes_precedence_over_body_match() {
         assert_eq!(
             verdict(Some("xss"), Some("sqli")),
             Verdict::Reject("xss"),
