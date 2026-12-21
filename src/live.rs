@@ -55,7 +55,7 @@ pub async fn announce_changes(
         String::new(),
         String::new(),
         // Метка времени подсказке не нужна: подписчик перечитывает данные
-        // сразу, а не разбирает историю. Ради неё тянуть в оболочку chrono ни к чему.
+        // сразу, а не разбирает историю.
         String::new(),
     );
     svod_kernel::events::publish(&state, ev);

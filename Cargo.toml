@@ -1,6 +1,6 @@
 [package]
 name = "svod-host"
-version = "0.3.0"
+version = "0.4.0"
 # Версионируется независимо: это обвязка, а не контракт.
 edition = "2024"
 
@@ -8,7 +8,7 @@ edition = "2024"
 # журнала, гейт Swagger, миграции и пул. Всё, что одинаково у любого продукта на
 # axum, — чтобы второй продукт не копировал восемьсот строк.
 [dependencies]
-svod-kernel = { version = "0.3", registry = "hse-t1-fkn" }
+svod-kernel = { version = "0.4", registry = "hse-t1-fkn" }
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
@@ -18,18 +18,18 @@ tower-http = { version = "0.7", features = ["cors", "trace"] }
 tracing = "0.1"
 serde_json = "1"
 urlencoding = "2"
-utoipa = { version = "6", features = ["axum_extras", "uuid", "chrono"] }
+utoipa = { version = "6", features = ["axum_extras", "uuid"] }
 utoipa-swagger-ui = { version = "10", features = ["axum"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-diesel = { version = "2.3", default-features = false, features = [
+diesel = { version = "2.4.1", default-features = false, features = [
 	"postgres_backend",
 ] }
-diesel-async = { version = "0.9", features = [
+diesel-async = { version = "0.10", features = [
 	"postgres",
 	"deadpool",
 	"async-connection-wrapper",
 ] }
-diesel_migrations = "2.3"
+diesel_migrations = "2.4"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
