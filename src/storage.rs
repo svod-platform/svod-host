@@ -21,9 +21,8 @@ use svod_kernel::platform::Port;
 use svod_kernel::plugin::PluginRegistry;
 use svod_kernel::storage::{Storage, StorageMode, internal};
 
-// Общих миграций у платформы нет: таблицы привозят плагины
-// (`Plugin::migrations`). Продукт может передать СВОИ — так у реестра ИИ
-// остаётся его накопленная история, которую переписывать нельзя.
+// Модули поставляют миграции через `Plugin::migrations`. Миграции приложения
+// передаются отдельно, чтобы сохранить порядок уже применённых изменений.
 
 pub(crate) async fn prepare(
     cfg: &Config,
@@ -186,8 +185,6 @@ async fn run_migrations(
 /// Общие миграции продукта применяет diesel (`run_migrations`), а таблицы,
 /// которые плагин привозит с собой, — этот исполнитель: он ведёт свой учёт в
 /// `plugin_migrations` и применяет только неприменённое, по возрастанию версии.
-/// Так новый проект добавляет свои таблицы, не дописывая чужой общий каталог
-/// миграций (фаза 6, шаг 4).
 pub async fn apply_plugin_migrations(
     url: &str,
     sets: &[(&'static str, &'static [Migration])],
