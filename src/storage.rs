@@ -1,14 +1,13 @@
-//! Открытие хранилища продукта: миграции, пул, выбор режима.
+//! Open the product storage: migrations, pool, and mode selection.
 //!
-//! Всё, что здесь есть, — это «где лежат данные и как их подготовить». Какие
-//! таблицы существуют, какие строки в них и какие запросы к ним, знает не
-//! оболочка, а плагин-владелец: он получает готовую ручку `Storage` и приносит
-//! свои реализации портов сам (`Plugin::provide_ports`).
+//! This module only handles where the data lives and how to prepare it. The plugin that owns the
+//! data knows which tables exist, what rows they contain, and which queries to run. It receives a
+//! ready-to-use `Storage` handle and provides its own port implementations
+//! (`Plugin::provide_ports`).
 //!
-//! **Что здесь было раньше.** Тип `PgRepo`, реализующий тринадцать портов
-//! восьми плагинов, зеркальный ему `MemoryRepo` и трейт-агрегат `FullStore`,
-//! перечисляющий их списком, — 3.6 тысячи строк, которые приходилось править
-//! при добавлении любого плагина со своими таблицами.
+//! **What was here before.** `PgRepo`, implementing thirteen ports for eight plugins, its in-memory
+//! counterpart `MemoryRepo`, and the aggregate `FullStore` trait listing them all amounted to 3.6
+//! thousand lines that had to be changed whenever a plugin added its own tables.
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::deadpool::Pool;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
@@ -21,9 +20,8 @@ use svod_kernel::platform::Port;
 use svod_kernel::plugin::PluginRegistry;
 use svod_kernel::storage::{Storage, StorageMode, internal};
 
-// Общих миграций у платформы нет: таблицы привозят плагины
-// (`Plugin::migrations`). Продукт может передать СВОИ — так у реестра ИИ
-// остаётся его накопленная история, которую переписывать нельзя.
+// Modules supply migrations through `Plugin::migrations`. Application migrations are passed
+// separately to preserve the order of changes already applied.
 
 pub(crate) async fn prepare(
     cfg: &Config,
@@ -34,19 +32,19 @@ pub(crate) async fn prepare(
     if mode == StorageMode::PluginManaged {
         anyhow::ensure!(
             product_migrations.is_none(),
-            "сборка с хранилищами плагинов передала хосту SQL-миграции продукта"
+            "build with plugin storage passed product SQL migrations to the host"
         );
         for plugin in registry.enabled() {
             let manifest = plugin.manifest();
             anyhow::ensure!(
                 !manifest.requires.contains(&Storage::NAME),
-                "плагин «{}» требует порт «{}», а хранилища подключают плагины",
+                "plugin “{}” requires port “{}”, but storage provides plugins",
                 manifest.id,
                 Storage::NAME
             );
             anyhow::ensure!(
                 plugin.migrations().is_empty(),
-                "плагин «{}» передал хосту SQL-миграции",
+                "plugin “{}” passed SQL migrations to the host",
                 manifest.id
             );
         }
@@ -70,11 +68,11 @@ pub(crate) async fn prepare(
     .map(Some)
 }
 
-/// Открыть хранилище по конфигурации.
+/// Open storage according to the configuration.
 ///
-/// `Some(url)` — Postgres: применяем миграции продукта и строим пул.
-/// `None` — in-memory: живёт в процессе одного пода, поэтому в проде запрещено
-/// (иначе реплики разошлись бы состоянием).
+/// `Some(url)` — Postgres: apply product migrations and create a pool. `None` — in-memory: it lives
+/// in a single pod process, so it is forbidden in production (otherwise, replicas would diverge in
+/// state).
 pub async fn open(
     database_url: Option<&String>,
     pool_max_size: Option<usize>,
@@ -134,7 +132,7 @@ async fn migrate(
     product_migrations: Option<EmbeddedMigrations>,
     plugin_migrations: &[(&'static str, &'static [Migration])],
 ) -> ApiResult<()> {
-    // Одна сессия держит блокировку до завершения обеих фаз.
+    // A single session holds the lock until both phases finish.
     let mut conn = migration_connection(url).await?;
     if let Some(migrations) = product_migrations {
         conn = run_migrations(conn, migrations).await?;
@@ -150,7 +148,7 @@ async fn migrate(
 
 async fn migration_connection(url: &str) -> ApiResult<AsyncPgConnection> {
     const LOCK_KEY: i64 = i64::from_be_bytes(*b"SVODmig1");
-    // Соединение выделено для миграций. Закрытие сессии освобождает блокировку.
+    // A connection is reserved for migrations. Closing the session releases the lock.
     let mut conn = AsyncPgConnection::establish(url).await.map_err(internal)?;
     diesel::sql_query("SELECT pg_advisory_lock($1)")
         .bind::<diesel::sql_types::BigInt, _>(LOCK_KEY)
@@ -160,7 +158,7 @@ async fn migration_connection(url: &str) -> ApiResult<AsyncPgConnection> {
     Ok(conn)
 }
 
-/// Накатывает невыполненные общие миграции продукта по порядку (при старте).
+/// Apply unapplied shared product migrations in order (at startup).
 async fn run_migrations(
     conn: AsyncPgConnection,
     migrations: EmbeddedMigrations,
@@ -181,13 +179,11 @@ async fn run_migrations(
     .map_err(internal)?
 }
 
-/// Накатить миграции плагинов.
+/// Apply plugin migrations.
 ///
-/// Общие миграции продукта применяет diesel (`run_migrations`), а таблицы,
-/// которые плагин привозит с собой, — этот исполнитель: он ведёт свой учёт в
-/// `plugin_migrations` и применяет только неприменённое, по возрастанию версии.
-/// Так новый проект добавляет свои таблицы, не дописывая чужой общий каталог
-/// миграций (фаза 6, шаг 4).
+/// Diesel applies shared product migrations (`run_migrations`); this runner applies tables supplied
+/// by plugins. It tracks them in `plugin_migrations` and applies only pending migrations, in
+/// ascending version order.
 pub async fn apply_plugin_migrations(
     url: &str,
     sets: &[(&'static str, &'static [Migration])],
@@ -224,30 +220,30 @@ async fn run_plugin_migrations(
                 .collect();
 
         for m in svod_kernel::migrations::pending(migrations, &done) {
-            // Отметка-признак: таблица уже существует (её создали общие миграции
-            // существующей установки) — записываем миграцию как пройденную, но
-            // НЕ выполняем. Боевую базу перенос таблиц к плагинам не трогает.
+            // Marker: the table already exists (created by shared migrations on an existing
+            // installation). Record the migration as applied, but do NOT execute it. Moving tables
+            // to plugins does not affect the live database.
             let body = match m.baseline {
                 Some(table) if table_exists(conn, table).await? => {
                     tracing::info!(
-                        "plugin migration {plugin}/{} — таблица «{table}» уже есть, отмечена как применённая",
+                        "plugin migration {plugin}/{} — table “{table}” already exists; marked as applied",
                         m.version
                     );
                     String::new()
                 }
                 _ => format!("{};", m.sql),
             };
-            // Миграция и отметка о ней — одной транзакцией: иначе упавший накат
-            // может остаться «применённым» или примениться повторно.
+            // Apply the migration and record it in one transaction; otherwise, a failed migration
+            // could be left marked as applied or applied again.
             let sql = format!(
                 "BEGIN; {} INSERT INTO plugin_migrations (plugin, version) VALUES ('{}', '{}'); COMMIT;",
                 body,
                 plugin.replace('\'', "''"),
                 m.version.replace('\'', "''")
             );
-            conn.batch_execute(&sql)
-                .await
-                .map_err(|e| AppError::Internal(format!("миграция {plugin}/{}: {e}", m.version)))?;
+            conn.batch_execute(&sql).await.map_err(|e| {
+                AppError::Internal(format!("migration {plugin}/{}: {e}", m.version))
+            })?;
             tracing::info!("plugin migration applied {plugin}/{}", m.version);
             applied_total += 1;
         }
@@ -255,7 +251,7 @@ async fn run_plugin_migrations(
     Ok(applied_total)
 }
 
-/// Есть ли уже такая таблица в текущей схеме.
+/// Whether the table already exists in the current schema.
 async fn table_exists(conn: &mut AsyncPgConnection, table: &str) -> ApiResult<bool> {
     #[derive(diesel::QueryableByName)]
     struct Exists {

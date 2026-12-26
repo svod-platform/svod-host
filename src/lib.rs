@@ -1,17 +1,17 @@
-//! Обвязка запуска: из чего собирается работающее приложение.
+//! Application startup wrapper: what goes into a running application.
 //!
-//! Здесь всё, что одинаково у любого продукта на axum: проверка манифестов,
-//! подготовка хранилища, регистрация и подключение служб, применение настроек,
-//! сборка роутера, слои безопасности и журнала, гейт
-//! Swagger, проверки живости.
+//! Everything here is common to any axum application: validate manifests, prepare storage, register
+//! and connect services, apply settings, build the router, add security and access-log layers, gate
+//! Swagger, and provide health checks.
 //!
-//! Продуктовое приходит параметрами: сам продукт (состав плагинов, схема полей,
-//! модель ролей), его накопленные миграции, если они есть, и заголовок спеки.
+//! Product-specific inputs: the product itself (plugin set, field schema, role model), its
+//! accumulated migrations, if any, and the spec title.
 //!
-//! Крейт отдельный, а не часть ядра: ядро — словарь и загрузчик, оно не должно
-//! навязывать веб-стек. Продукт с другим способом публикации напишет свою
-//! обвязку, не трогая платформу; а тем, кого axum устраивает, не придётся
-//! копировать восемьсот строк в каждый новый проект.
+//! This is a separate crate, not part of the core: the core is a dictionary and loader and should
+//! not impose a web stack. A product with a different publishing method can write its own wrapper
+//! without changing the platform; products using axum need not copy eight hundred lines into every
+//! new project.
+mod admission;
 pub mod http;
 pub mod live;
 pub mod security;
@@ -19,10 +19,11 @@ pub mod storage;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
-use axum::middleware::{self};
+use axum::extract::Request;
+use axum::middleware::{self, Next};
 use axum::{Router, routing::get};
-use tower_http::trace::TraceLayer;
 use utoipa_swagger_ui::SwaggerUi;
 
 use svod_kernel::AppState;
@@ -30,18 +31,47 @@ use svod_kernel::config::Config;
 use svod_kernel::product::Product;
 use svod_kernel::session::{CurrentUser, SessionLayer, SessionLayerHost};
 
-/// Собирает роутер и адрес из конфигурации и состава продукта.
+/// The same set of static modules at startup and export, without storage.
+pub fn product_registry(
+    product: &dyn Product,
+    disabled: Vec<String>,
+) -> anyhow::Result<svod_kernel::plugin::PluginRegistry> {
+    let mut registry = svod_kernel::plugin::PluginRegistry::new(disabled);
+    for plugin in product.plugins() {
+        registry.register(plugin);
+    }
+    let problems = registry.check_manifests();
+    if !problems.is_empty() {
+        anyhow::bail!("plugin composition errors:\n  {}", problems.join("\n  "));
+    }
+    Ok(registry)
+}
+
+/// Builds the router and address from the configuration and product composition.
 pub async fn build_app(
     cfg: Config,
     product: &dyn Product,
-    // Версия ХОСТА продукта (env!("CARGO_PKG_VERSION") его крейта): именно её
-    // показывает /config и штампует выкат из тега.
+    // The product HOST version (`env!("CARGO_PKG_VERSION")` from its crate): this is what `/config`
+    // reports and what a deployment tagged with the version records.
     product_version: &'static str,
     product_migrations: Option<diesel_migrations::EmbeddedMigrations>,
     api_doc: utoipa::openapi::OpenApi,
 ) -> anyhow::Result<(Router, SocketAddr)> {
-    // rustls 0.23 требует процессного crypto-провайдера (для TLS-режимов SMTP).
-    // Идемпотентно: повторная установка возвращает Err — игнорируем.
+    let (app, addr, _) =
+        build_app_with_state(cfg, product, product_version, product_migrations, api_doc).await?;
+    Ok((app, addr))
+}
+
+/// Build the HTTP app and return its services for process shutdown.
+pub async fn build_app_with_state(
+    cfg: Config,
+    product: &dyn Product,
+    product_version: &'static str,
+    product_migrations: Option<diesel_migrations::EmbeddedMigrations>,
+    api_doc: utoipa::openapi::OpenApi,
+) -> anyhow::Result<(Router, SocketAddr, AppState)> {
+    // rustls 0.23 requires a process-wide crypto provider (for SMTP TLS modes). Installation is
+    // idempotent: a repeated install returns `Err`, which we ignore.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     if cfg.seed_demo_data {
@@ -49,24 +79,13 @@ pub async fn build_app(
     } else {
         tracing::info!("demo data disabled — clean install, no demo accounts");
     }
-    // Факты установки: их спрашивает любой плагин, которому они нужны (демо-режим,
-    // прод-инварианты, экран первичной настройки), — вместо десятка аргументов от
-    // оболочки.
+    // Installation facts: any plugin that needs them (demo mode, production invariants, initial
+    // setup screen) can query them, instead of receiving a dozen arguments from the wrapper.
 
-    // Продуктовая часть: схема полей объекта и модель ролей. Это и есть то, чем
-    // один продукт платформы отличается от другого.
+    // The application passes the host the object schema and role model.
     tracing::info!("product: {} ({})", product.id(), product.name());
 
-    let mut registry = svod_kernel::plugin::PluginRegistry::new(cfg.plugins_disabled.clone());
-    for plugin in product.plugins() {
-        registry.register(plugin);
-    }
-    // Несовместимая сборка не должна накатывать миграции.
-    let problems = registry.check_manifests();
-    if !problems.is_empty() {
-        anyhow::bail!("ошибки состава плагинов:\n  {}", problems.join("\n  "));
-    }
-    let registry = Arc::new(registry);
+    let registry = Arc::new(product_registry(product, cfg.plugins_disabled.clone())?);
 
     let storage =
         storage::prepare(&cfg, product.storage_mode(), product_migrations, &registry).await?;
@@ -87,9 +106,8 @@ pub async fn build_app(
             version: product_version,
         },
     ));
-    // Факты установки: их спрашивает любой плагин, которому они нужны (демо-режим,
-    // прод-инварианты, экран первичной настройки) — из реестра, а не из статики
-    // процесса.
+    // Installation facts: any plugin that needs them (demo mode, production invariants, initial
+    // setup screen) queries them from the registry, not from process-wide statics.
     platform.provide::<svod_kernel::platform::Install>(Arc::new(svod_kernel::platform::Install {
         prod_mode: cfg.prod_mode,
         demo_data: cfg.seed_demo_data,
@@ -99,60 +117,55 @@ pub async fn build_app(
     platform.provide::<svod_kernel::platform::EnabledPlugins>(Arc::new(
         svod_kernel::platform::EnabledPlugins(registry.enabled_ids()),
     ));
-    // Модель ролей продукта: какие роли есть и что каждая может. Служба, а не
-    // глобал: у Репозитория роли другие, и в одном процессе они не должны
-    // мешать друг другу.
+    // The role model is stored in the instance registry so permissions do not overlap.
     platform.provide::<svod_kernel::authz::RoleModel>(Arc::new(product.role_model()));
-    // Реестр плагинов — тоже служба: по нему раздел настроек раздаёт
-    // изменившиеся настройки плагинам на лету (`Plugin::configure`). Раньше это
-    // делал отдельный шов ядра, который перестали закрывать, — и сохранённые
-    // настройки применялись только после перезапуска.
+    // The plugin registry is a service too: the settings section uses it to dispatch changed
+    // settings to plugins at runtime (`Plugin::configure`). This used to be handled by a separate
+    // core seam that was no longer maintained, so saved settings only took effect after a restart.
     platform.provide::<svod_kernel::plugin::PluginRegistry>(registry.clone());
-    // Схема полей продукта — служба, а не глобал: её берут из реестра и
-    // хранилище (нормализация продуктовых полей), и обработчики каталога.
+    // The product field schema is a service, not a global: both storage (for normalizing product
+    // fields) and catalog handlers get it from the registry.
     platform.provide::<svod_kernel::domain::schema::ObjectSchema>(Arc::new(product.schema()));
     platform.provide::<SessionLayerHost>(Arc::new(SessionLayerHost));
     registry.provide_ports_all(&mut platform).await?;
 
-    // Манифесты сверяются с реальностью ДО подключения швов и раздачи настроек:
-    // иначе несобранная зависимость всплывает паникой внутри чужого плагина, а
-    // не внятным сообщением при старте.
+    // Validate manifests against reality BEFORE connecting seams or dispatching settings.
+    // Otherwise, a missing dependency surfaces as a panic inside another plugin instead of a clear
+    // startup error.
     let problems = registry.check_ports(&platform);
     if !problems.is_empty() {
         anyhow::bail!(
-            "зависимости плагинов не удовлетворены:\n  {}",
+            "plugin dependencies not satisfied:\n  {}",
             problems.join("\n  ")
         );
     }
 
     let state: AppState = Arc::new(platform);
 
-    // ЕЛК/MDM/ESB конфигурируются в админке (БД) + env-override. Берём эффективные
-    // настройки (БД ∪ env) и инициализируем интеграционные модули из них; дальше
-    // сохранение настроек в админке переинициализирует их на лету.
-    // Эффективные настройки — из снимка в реестре: обвязка не знает, какой
-    // плагин их собирает, и продукт без раздела настроек тоже поднимется.
+    // Plugins receive a settings snapshot with environment variables applied. If the settings
+    // module is disabled, the host still starts without it.
     let eff = svod_kernel::settings_snapshot::current(&state);
 
-    // Швы платформы закрывают САМИ плагины: хост не знает, кто даёт справочник
-    // людей, подсказки значений, перенос авторства или рассылку уведомлений.
+    // Platform seams are provided by the plugins THEMSELVES: the host does not know which plugin
+    // provides the people directory, value suggestions, authorship transfer, or notification
+    // delivery.
     registry.wire_all(&state);
-    // Настройки раздаём плагинам: каждый достаёт своё сам (`Plugin::configure`).
-    // Хост больше не знает, что нужно входу, MDM или шине.
+    // Dispatch settings to plugins: each plugin retrieves its own settings (`Plugin::configure`).
+    // The host no longer needs to know what authentication, MDM, or the bus requires.
     registry.configure_all(&state, &eff);
 
-    // Схема публикации (за reverse-proxy):
+    // Publishing topology (behind a reverse proxy):
     //   frontend → /            (SPA)
     //   API      → /api/v1/*
     //   Swagger  → /api/swagger
-    // Keycloak вынесен на отдельный домен.
-    // Swagger UI + openapi.json. В проде (PROD_MODE) — за admin-гейтом; в dev/демо
-    // открыт без входа (удобно смотреть контракт API локально).
+    // Keycloak is on a separate domain. Swagger UI + openapi.json. In production (`PROD_MODE`),
+    // access is gated by admin authentication; in dev/demo it is open without login (useful for
+    // inspecting the API contract locally).
     const SPEC: &str = "/api/swagger/openapi.json";
+    let mut api_doc = api_doc;
+    api_doc.merge(registry.enabled_openapi());
     let swagger = if let Some(publish) = state.get::<dyn svod_kernel::plugin::LiveOpenApi>() {
-        let mut doc = api_doc;
-        doc.merge(registry.enabled_openapi());
-        let base = Arc::new(doc);
+        let base = Arc::new(api_doc);
         let services = state.clone();
         Router::new()
             .merge(SwaggerUi::new("/api/swagger").config(utoipa_swagger_ui::Config::new([SPEC])))
@@ -182,28 +195,41 @@ pub async fn build_app(
         swagger
     };
 
-    // Реестр плагинов: выключенные из конфига (PLUGINS_DISABLED) не монтируются.
-    // Список включённых уходит на фронт (/config).
+    // Plugin registry: plugins disabled in the config (`PLUGINS_DISABLED`) are not mounted. The
+    // list of enabled plugins is sent to the frontend (`/config`).
     tracing::info!("plugins enabled: {}", registry.enabled_ids().join(", "));
 
-    // `/api/v1` собирается ЦЕЛИКОМ из роутеров включённых плагинов: своих
-    // маршрутов у оболочки не осталось. Общее состояние применяется один раз.
-    let api_v1 = registry.router().with_state(state.clone());
-    // Слои продукта — поверх маршрутов всех плагинов, но внутри общей защиты и
-    // журнала доступа: отклонённое продуктом тоже попадает в журнал.
+    // `/api/v1` is built ENTIRELY from the routers of enabled plugins: the wrapper has no routes of
+    // its own. Shared state is applied once.
+    let mut api_v1 = Router::new();
+    for plugin in registry.enabled() {
+        let component = plugin.manifest().id;
+        api_v1 = api_v1.merge(plugin.routes().layer(middleware::from_fn(
+            move |request: Request, next: Next| async move {
+                let started = Instant::now();
+                let response = next.run(request).await;
+                svod_kernel::telemetry::observe(
+                    "plugin_static",
+                    component,
+                    started.elapsed(),
+                    response.status().as_u16() < 400,
+                );
+                response
+            },
+        )));
+    }
+    let api_v1 = api_v1.with_state(state.clone());
+    // Product layers wrap all plugin routes but sit inside the shared security and access-log
+    // layers, so requests rejected by the product are logged too.
     let api_v1 = product.layer(api_v1, &state);
 
+    let admission = admission::Admission::new();
     let app = Router::new()
-        .route("/healthz", get(crate::http::healthz))
-        .route(
-            "/readyz",
-            get(crate::http::readyz).with_state(state.clone()),
-        )
         .nest("/api/v1", api_v1)
         .merge(swagger)
-        // access_log снаружи inject_guard: в журнал попадают и его отказы.
-        // Оповещение об изменениях (live): внутри защиты — до шины доходят только
-        // запросы, прошедшие проверку, и только успешные.
+        // `access_log` wraps `inject_guard`, so its rejections are logged too. Live change
+        // notifications sit inside the guard: only requests that pass validation reach the bus, and
+        // only successful ones.
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::live::announce_changes,
@@ -215,20 +241,35 @@ pub async fn build_app(
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::security::access_log,
+        ))
+        .layer(middleware::from_fn_with_state(
+            (admission.clone(), state.clone()),
+            crate::admission::identity,
         ));
 
-    // Управляемая сессия нужна журналам и admin-гейту Swagger. CORS и trace
-    // остаются снаружи: preflight не требует сессии, а trace видит и отказы слоя.
+    // The managed session is needed by the logs and Swagger admin gate. CORS and trace stay
+    // outside: preflight requests do not need a session, and trace sees layer rejections too.
     let (app, cors_headers) = match state.get::<dyn SessionLayer>() {
         Some(layer) => (layer.wrap(app, &state), layer.request_headers()),
         None => (app, Vec::new()),
     };
     let app = app
+        // Probes must remain available when session storage is degraded.
+        .route("/healthz", get(crate::http::healthz))
+        .route("/livez", get(crate::http::healthz))
+        .route(
+            "/readyz",
+            get(crate::http::readyz).with_state(state.clone()),
+        )
+        .layer(middleware::from_fn_with_state(
+            admission,
+            crate::admission::admit,
+        ))
         .layer(crate::http::build_cors_with_headers(
             cfg.cors_allowed_origins.as_deref(),
             cors_headers,
         ))
-        .layer(TraceLayer::new_for_http());
+        .layer(middleware::from_fn(crate::admission::correlate));
 
-    Ok((app, cfg.bind_addr))
+    Ok((app, cfg.bind_addr, state))
 }

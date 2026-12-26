@@ -1,14 +1,8 @@
-//! Обвязка HTTP-запуска: проверки живости, гейт Swagger, слой CORS.
+//! Health checks, Swagger access, and CORS.
 //!
-//! Живёт в ОБОЛОЧКЕ продукта, а не в ядре: это выбор веб-стека (axum,
-//! tower-http), а ядро описывает контракты, а не транспорт. Продукт с другим
-//! способом публикации напишет свою обвязку, не трогая платформу.
-//!
-//! Проверки живости, гейт Swagger, слой CORS. Раньше это лежало в оболочке
-//! продукта — и второй продукт copy-paste'ил бы его себе. Состав плагинов,
-//! выбор хранилища и модель ролей остаются за продуктом: это и есть его
-//! содержание, а не обвязка.
-use std::time::Duration;
+//! The axum and tower-http layer stays in the host. The application supplies the plugin set,
+//! storage, and role model.
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Request, State};
@@ -28,9 +22,9 @@ pub async fn healthz() -> &'static str {
     "ok"
 }
 
-/// Middleware: пускает к Swagger только администратора с сессией.
-/// Нет сессии → 401, иная роль → 403. Cookie приходит same-origin (за reverse-proxy
-/// фронт и API на одном домене; в dev — через vite-прокси).
+/// Middleware: allows only an administrator with a session to access Swagger. No session → 401; any
+/// other role → 403. The cookie is same-origin (behind a reverse proxy, the frontend and API share
+/// a domain; in dev, requests go through the Vite proxy).
 pub async fn require_admin(req: Request, next: Next) -> Response {
     let allowed = req
         .extensions()
@@ -40,10 +34,14 @@ pub async fn require_admin(req: Request, next: Next) -> Response {
         Some(true) => next.run(req).await,
         Some(false) => (
             StatusCode::FORBIDDEN,
-            "Swagger доступен только администратору",
+            "Swagger is available to administrators only",
         )
             .into_response(),
-        None => (StatusCode::UNAUTHORIZED, "Требуется вход администратора").into_response(),
+        None => (
+            StatusCode::UNAUTHORIZED,
+            "Administrator authentication required",
+        )
+            .into_response(),
     }
 }
 
@@ -52,7 +50,15 @@ pub(crate) struct PostgresReadiness(pub PgPool);
 #[async_trait::async_trait]
 impl ReadinessProbe for PostgresReadiness {
     async fn is_ready(&self) -> bool {
-        let Ok(mut conn) = self.0.get().await else {
+        let start = Instant::now();
+        let connection = self.0.get().await;
+        svod_kernel::telemetry::observe(
+            "postgres_pool",
+            "checkout",
+            start.elapsed(),
+            connection.is_ok(),
+        );
+        let Ok(mut conn) = connection else {
             return false;
         };
         diesel::sql_query("SELECT 1")
@@ -79,9 +85,17 @@ async fn dependencies_ready(state: &svod_kernel::AppState) -> bool {
 pub async fn readyz(
     State(state): State<svod_kernel::AppState>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let ready = tokio::time::timeout(Duration::from_millis(750), dependencies_ready(&state))
-        .await
-        .unwrap_or(false);
+    let start = Instant::now();
+    let ready = if svod_kernel::runtime::draining() {
+        false
+    } else {
+        tokio::select! {
+            biased;
+            _ = svod_kernel::runtime::shutdown() => false,
+            ready = tokio::time::timeout(Duration::from_millis(750), dependencies_ready(&state)) => ready.unwrap_or(false),
+        }
+    };
+    svod_kernel::telemetry::observe("health", "readiness", start.elapsed(), ready);
     if ready {
         (
             StatusCode::OK,
@@ -95,9 +109,9 @@ pub async fn readyz(
     }
 }
 
-/// CORS-слой. Заданы origin'ы (CSV) → ограничиваем ими и разрешаем cookie-креды
-/// (явные методы/заголовки, т.к. wildcard несовместим с credentials). Не заданы →
-/// проницаемый CORS для dev.
+/// CORS layer. If origins (CSV) are configured, restrict access to them and allow credentials
+/// (explicit methods/headers, since a wildcard is incompatible with credentials). If none are
+/// configured, allow permissive CORS for dev.
 pub fn build_cors(allowed_origins: Option<&str>) -> CorsLayer {
     build_cors_with_headers(allowed_origins, Vec::new())
 }
@@ -114,7 +128,14 @@ pub(crate) fn build_cors_with_headers(
                 .filter(|s| !s.is_empty())
                 .filter_map(|s| s.parse().ok())
                 .collect();
-            for name in [header::CONTENT_TYPE, header::AUTHORIZATION] {
+            for name in [
+                header::CONTENT_TYPE,
+                header::AUTHORIZATION,
+                HeaderName::from_static("last-event-id"),
+                HeaderName::from_static("x-svod-revision"),
+                HeaderName::from_static(crate::admission::REQUEST_ID),
+                HeaderName::from_static(crate::admission::TRACEPARENT),
+            ] {
                 if !extra_headers.contains(&name) {
                     extra_headers.push(name);
                 }
@@ -123,6 +144,7 @@ pub(crate) fn build_cors_with_headers(
                 .allow_origin(origins)
                 .allow_methods([
                     Method::GET,
+                    Method::HEAD,
                     Method::POST,
                     Method::PUT,
                     Method::PATCH,
@@ -130,6 +152,10 @@ pub(crate) fn build_cors_with_headers(
                     Method::OPTIONS,
                 ])
                 .allow_headers(extra_headers)
+                .expose_headers([
+                    HeaderName::from_static(crate::admission::REQUEST_ID),
+                    HeaderName::from_static(crate::admission::TRACEPARENT),
+                ])
                 .allow_credentials(true)
         }
         None => CorsLayer::permissive(),
@@ -162,7 +188,7 @@ mod tests {
                 .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
                 .header(
                     header::ACCESS_CONTROL_REQUEST_HEADERS,
-                    "content-type,authorization,x-csrf-token",
+                    "content-type,authorization,x-csrf-token,last-event-id,x-svod-revision,traceparent",
                 )
                 .body(Body::empty())?;
             let response = app.oneshot(request).await?;
@@ -177,6 +203,11 @@ mod tests {
             };
             assert!(allows(&header::CONTENT_TYPE));
             assert!(allows(&header::AUTHORIZATION));
+            assert!(allows(&HeaderName::from_static("last-event-id")));
+            assert!(allows(&HeaderName::from_static("x-svod-revision")));
+            assert!(allows(&HeaderName::from_static(
+                crate::admission::TRACEPARENT
+            )));
             assert_eq!(allows(&session_header), allow_session_header);
         }
         Ok(())

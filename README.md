@@ -1,12 +1,7 @@
 # svod-host
 
-Порядок старта, сборка роутера, слои безопасности и журнала, гейт Swagger,
-миграции и пул соединений — всё, что одинаково у любого продукта на axum.
-Отдельно от ядра: ядро не навязывает веб-стек.
+Startup order, router construction, security and logging layers, Swagger gate,
+migrations, and connection pool — everything common to any product using axum.
+Separate from the core: the core does not mandate a web stack.
 
-Часть платформы **«Свод»**, на которой собираются продукты НИУ ВШЭ: реестр
-ИИ-сервисов (`airegistry`) и Репозиторий исследовательских данных (`hserepo`).
-
-Крейт версионируется независимо; продукт подключает его сабмодулем и сводит все
-ссылки на ядро к одной копии через `[patch]` — иначе типы из разных копий ядра
-не совпадут.
+Place this crate next to `svod-kernel` in `svod/`. All modules must use the same copy of the kernel.
