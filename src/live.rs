@@ -1,19 +1,16 @@
-//! Оповещение об изменениях для live-обновления интерфейса.
+//! Change notifications for live UI updates.
 //!
-//! Экранам нужно узнавать, что данные изменил КТО-ТО ДРУГОЙ. Доменные события
-//! (`Event::broadcast` в обработчиках) для этого не годятся: их публикуют лишь
-//! несколько мест — комментарии, упоминания, сообщения форума, — и «живыми»
-//! оказывались бы отдельные куски интерфейса, а остальное молчало бы до
-//! перезагрузки.
+//! Screens need to know when SOMEONE ELSE has changed data. Domain events (`Event::broadcast` in
+//! handlers) are not suitable: only a few places publish them—comments, mentions, forum messages—so
+//! only isolated parts of the UI would be live while the rest stayed unchanged until reload.
 //!
-//! Поэтому источник правды здесь — сам факт УСПЕШНОЙ изменяющей операции:
-//! слой смотрит на метод и код ответа и кладёт в шину короткое сообщение «вот
-//! этот путь изменился». Никакой обработчик про это не знает и знать не должен,
-//! новый маршрут получает live-обновление бесплатно.
+//! So the source of truth here is the fact of a successful mutating operation: the layer checks the
+//! method and response code and puts a short message on the bus saying “this path changed.” No
+//! handler knows about this or needs to; new routes get live updates for free.
 //!
-//! Событие намеренно грубое (путь + метод, без тела): подписчик по нему решает,
-//! что перечитать. Данные ходят обычными запросами — через SSE не течёт ничего,
-//! чего вызывающий не увидел бы и так.
+//! The event is intentionally coarse-grained (path + method, no body): subscribers decide what to
+//! reload. Data travels through ordinary requests—nothing the caller could not already see flows
+//! over SSE.
 use axum::{
     extract::Request,
     http::{Method, StatusCode},
@@ -21,11 +18,11 @@ use axum::{
     response::Response,
 };
 
-/// Вид события шины для таких оповещений. Фронт слушает именно его.
+/// Bus event type for these notifications. The frontend listens for this specific type.
 pub const KIND: &str = "live";
 
-/// Оповестить шину об успешной правке. Читающие запросы и неуспешные ответы
-/// пропускаем: перечитывать нечего.
+/// Notify the bus about a successful mutation. Ignore read requests and unsuccessful responses:
+/// there is nothing to reload.
 pub async fn announce_changes(
     axum::extract::State(state): axum::extract::State<svod_kernel::AppState>,
     req: Request,
@@ -36,26 +33,27 @@ pub async fn announce_changes(
     let mutating = matches!(
         method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-    );
+    ) && !crate::admission::is_archive(&method, &path);
 
     let res = next.run(req).await;
 
     if !mutating || !res.status().is_success() {
         return res;
     }
-    // 204 тоже успех (удаление) — отдельной проверки не нужно.
+    // 204 counts as success (deletion), so no separate check is needed.
     debug_assert!(res.status() != StatusCode::NO_CONTENT || mutating);
 
-    // Актор в событии не нужен: подписчик перечитывает данные своими правами.
-    // Здесь его и неоткуда взять дёшево — сессию разбирает обработчик.
+    // The actor is unnecessary in the event: the subscriber rereads the data using its own
+    // permissions. There’s no cheap way to get the actor here anyway—the request handler parses the
+    // session.
     let ev = svod_kernel::events::Event::broadcast(
         KIND,
         uuid::Uuid::nil(),
         format!("{method} {path}"),
         String::new(),
         String::new(),
-        // Метка времени подсказке не нужна: подписчик перечитывает данные
-        // сразу, а не разбирает историю.
+        // The timestamp is unnecessary in the hint: the subscriber rereads the data immediately
+        // rather than processing history.
         String::new(),
     );
     svod_kernel::events::publish(&state, ev);

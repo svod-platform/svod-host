@@ -91,7 +91,7 @@ impl Plugin for TestPlugin {
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
             id: "probe",
-            name: "Проверка запуска",
+            name: "Startup check",
             version: "0.1.0",
             kernel: self.0.kernel,
             deps: &[],
@@ -118,12 +118,12 @@ impl Plugin for TestPlugin {
         if self.0.requires_host_storage {
             anyhow::ensure!(
                 platform.get::<Storage>().is_some(),
-                "отсутствует хранилище хоста"
+                "host storage is missing"
             );
         } else {
             anyhow::ensure!(
                 platform.get::<Storage>().is_none(),
-                "сборка получила хранилище хоста"
+                "build received host storage"
             );
         }
         for readiness in &self.0.readiness {
@@ -198,10 +198,10 @@ async fn startup_without_postgres_rejects_host_storage_and_migrations() -> anyho
         ..TestProduct::default()
     };
     for (migrations, expected) in [
-        (None, "плагин «probe» требует порт «HostStorage»"),
+        (None, "plugin “probe” requires port “HostStorage”"),
         (
             Some(PRODUCT_MIGRATIONS),
-            "передала хосту SQL-миграции продукта",
+            "passed product SQL migrations to the host",
         ),
     ] {
         let err = build_app(
@@ -213,7 +213,7 @@ async fn startup_without_postgres_rejects_host_storage_and_migrations() -> anyho
         )
         .await
         .err()
-        .with_context(|| format!("ожидалась ошибка: {expected}"))?;
+        .with_context(|| format!("expected error: {expected}"))?;
         assert!(err.to_string().contains(expected), "{err}");
     }
     product.requires_host_storage = false;
@@ -228,10 +228,10 @@ async fn startup_without_postgres_rejects_host_storage_and_migrations() -> anyho
     )
     .await
     .err()
-    .context("сборка приняла SQL-миграции плагина")?;
+    .context("build accepted plugin SQL migrations")?;
     assert!(
         err.to_string()
-            .contains("плагин «probe» передал хосту SQL-миграции"),
+            .contains("plugin “probe” passed SQL migrations to the host"),
         "{err}"
     );
     Ok(())
@@ -251,10 +251,10 @@ async fn incompatible_plugin_is_rejected_before_storage_checks() -> anyhow::Resu
     )
     .await
     .err()
-    .context("сборка приняла несовместимый плагин")?;
+    .context("build accepted an incompatible plugin")?;
 
     assert!(
-        err.to_string().contains("«probe» 0.1.0 требует ядро"),
+        err.to_string().contains("“probe” 0.1.0 requires core"),
         "{err}"
     );
     Ok(())
@@ -300,24 +300,24 @@ async fn stalled_database_connection_returns_503() -> anyhow::Result<()> {
 
     let response = tokio::time::timeout(std::time::Duration::from_secs(3), probe(&app, "/readyz"))
         .await
-        .context("проба готовности завершилась по своему тайм-ауту")??;
+        .context("readiness probe timed out")??;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     Ok(())
 }
 
 #[tokio::test]
-#[ignore = "требуется SVOD_TEST_DATABASE_URL с правом создать тестовую БД"]
+#[ignore = "SVOD_TEST_DATABASE_URL is required with permission to create a test database"]
 async fn readiness_depends_on_postgres_but_liveness_does_not() -> anyhow::Result<()> {
     use diesel_async::{AsyncConnection, AsyncPgConnection, SimpleAsyncConnection};
 
-    let url = std::env::var("SVOD_TEST_DATABASE_URL").context("адрес тестовой PostgreSQL")?;
+    let url = std::env::var("SVOD_TEST_DATABASE_URL").context("test PostgreSQL address")?;
     let mut control = AsyncPgConnection::establish(&url).await?;
     let name = format!("svod_ready_{}", uuid::Uuid::new_v4().simple());
     control
         .batch_execute(&format!("CREATE DATABASE {name}"))
         .await?;
     let (base, query) = url.split_once('?').unwrap_or((&url, ""));
-    let (server, _) = base.rsplit_once('/').context("URL с именем базы")?;
+    let (server, _) = base.rsplit_once('/').context("URL with database name")?;
     let mut cfg = config(true);
     cfg.database_url = Some(format!(
         "{server}/{name}{}",
@@ -362,7 +362,7 @@ async fn readiness_depends_on_postgres_but_liveness_does_not() -> anyhow::Result
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "требуется SVOD_TEST_DATABASE_URL для тестовой PostgreSQL"]
+#[ignore = "SVOD_TEST_DATABASE_URL is required for test PostgreSQL"]
 async fn concurrent_startup_applies_each_migration_once() -> anyhow::Result<()> {
     use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 
@@ -370,7 +370,7 @@ async fn concurrent_startup_applies_each_migration_once() -> anyhow::Result<()> 
         "01",
         "SELECT pg_sleep(0.3); INSERT INTO migration_probe VALUES ('plugin')",
     )];
-    let url = std::env::var("SVOD_TEST_DATABASE_URL").context("адрес тестовой PostgreSQL")?;
+    let url = std::env::var("SVOD_TEST_DATABASE_URL").context("test PostgreSQL address")?;
     let mut db = AsyncPgConnection::establish(&url).await?;
     let schema = format!("svod_test_{}", uuid::Uuid::new_v4().simple());
     db.batch_execute(&format!("CREATE SCHEMA {schema}")).await?;
@@ -395,9 +395,9 @@ async fn concurrent_startup_applies_each_migration_once() -> anyhow::Result<()> 
         tokio::join!(start(), start())
     })
     .await
-    .context("два запуска завершились")?;
-    drop(first.context("первый запуск")?);
-    drop(second.context("второй запуск")?);
+    .context("both runs completed")?;
+    drop(first.context("first run")?);
+    drop(second.context("second run")?);
 
     const BROKEN: &[Migration] = &[Migration::new(
         "02",
@@ -410,7 +410,7 @@ async fn concurrent_startup_applies_each_migration_once() -> anyhow::Result<()> 
     let failed = svod_host::storage::apply_plugin_migrations(&url, &[("probe", BROKEN)])
         .await
         .err()
-        .context("ошибочная миграция завершилась успешно")?;
+        .context("invalid migration completed successfully")?;
     assert!(failed.to_string().contains("probe/02"), "{failed}");
     let sets = [("probe", RETRY)];
     let retry = || svod_host::storage::apply_plugin_migrations(&url, &sets);
@@ -418,7 +418,7 @@ async fn concurrent_startup_applies_each_migration_once() -> anyhow::Result<()> 
         tokio::join!(retry(), retry())
     })
     .await
-    .context("повторные запуски не зависли на блокировке")?;
+    .context("repeated runs did not hang on the lock")?;
     let mut counts = [first?, second?];
     counts.sort();
     assert_eq!(counts, [0, 1]);

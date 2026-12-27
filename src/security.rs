@@ -1,14 +1,14 @@
-//! Безопасность на уровне запросов: детект известных инъекций + сквозное
-//! логирование (кто/откуда). Diesel уже параметризует запросы (SQLi через ORM
-//! не проходит), это defense-in-depth + аудит атак.
+//! Request-level security: detect known injections and log requests end to end (who/from where).
+//! Diesel already parameterizes queries (SQLi through the ORM is blocked); this adds defense in
+//! depth and attack auditing.
 //!
-//! - `inject_guard` — сканирует путь и строку запроса на сигнатуры атак; при
-//!   детекте логирует источник (target `security`) и отвечает 400.
+//! - `inject_guard` — scans the path and query string for attack signatures; on
+//!   detection, logs the source (target `security`) and returns 400.
 //!
-//!   В теле запроса пути, фрагменты кода и команды могут быть частью
-//!   отчёта. Такие совпадения попадают в журнал `security` и не блокируют запрос.
+//!   Request bodies may contain paths, code snippets, and commands as part of a report. These
+//!   matches are logged under `security` and do not block the request.
 //!
-//! - `access_log` — на каждый запрос: метод/путь/статус/латентность + user/IP/UA/req_id.
+//! - `access_log` — for every request: method/path/status/latency + user/IP/UA/req_id.
 use std::net::SocketAddr;
 use std::time::Instant;
 
@@ -22,11 +22,11 @@ use axum::{
 use svod_kernel::domain::access::AuthUser;
 use svod_kernel::session::{ApiTokenResolver, SessionUser, bearer_token};
 
-/// Лимит тела для сканирования. Больше — 413 (наши payload'ы малы).
+/// Body size limit for scanning. Larger bodies return 413 (our payloads are small).
 const BODY_LIMIT: usize = 1024 * 1024;
 
-/// Сигнатуры известных инъекций. Консервативно — высокосигнальные паттерны,
-/// чтобы не ловить легитимный ввод. Возвращает категорию.
+/// Signatures of known injections. Conservative: use high-confidence patterns to avoid flagging
+/// legitimate input. Returns a category.
 fn detect(s: &str) -> Option<&'static str> {
     let l = s.to_ascii_lowercase();
     let has = |p: &str| l.contains(p);
@@ -71,15 +71,15 @@ fn detect(s: &str) -> Option<&'static str> {
     None
 }
 
-/// Совпадение в адресе блокирует запрос, в теле служит только для аудита.
-/// Проверка сигнатур не заменяет параметризацию SQL и экранирование при выводе.
+/// A match in the address blocks the request; a match in the body is for auditing only. Signature
+/// checks do not replace SQL parameterization or output escaping.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
-    /// Отклонить запрос (совпадение в адресе), с названием категории.
+    /// Reject the request (address match), with the category name.
     Reject(&'static str),
-    /// Пропустить, но записать в журнал как подозрительное (совпадение в теле).
+    /// Allow the request, but log it as suspicious (body match).
     Observe(&'static str),
-    /// Ничего не найдено.
+    /// No matches found.
     Pass,
 }
 
@@ -91,7 +91,8 @@ pub(crate) fn verdict(uri_hit: Option<&'static str>, body_hit: Option<&'static s
     }
 }
 
-/// IP клиента: за reverse-proxy — `X-Forwarded-For`/`X-Real-IP`, иначе сокет.
+/// Client IP: behind a reverse proxy, use `X-Forwarded-For`/`X-Real-IP`; otherwise, use the socket
+/// address.
 fn client_ip(headers: &HeaderMap, conn: Option<SocketAddr>) -> String {
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
         && let Some(first) = xff.split(',').next()
@@ -120,9 +121,9 @@ fn user_label(user: &AuthUser) -> String {
     format!("{}:{:?}", user.sub, user.role)
 }
 
-/// Кто сделал запрос — для журнала доступа и security-логов.
+/// Who made the request—for the access log and security logs.
 ///
-/// Сначала сессия, затем долгоживущий API-токен (`mytask_*`).
+/// Session first, then a long-lived API token (`svod_*`).
 async fn current_user(
     state: &svod_kernel::AppState,
     headers: &HeaderMap,
@@ -132,7 +133,7 @@ async fn current_user(
         return user_label(&user.0);
     }
     if let Some(tok) = bearer_token(headers)
-        && tok.starts_with("mytask_")
+        && svod_kernel::session::is_api_token(tok)
         && let Some(resolver) = state.get::<dyn ApiTokenResolver>()
         && let Some(user) = resolver
             .resolve(tok, state.get::<svod_kernel::authz::RoleModel>())
@@ -143,7 +144,7 @@ async fn current_user(
     "guest".into()
 }
 
-/// Middleware: детект инъекций. При срабатывании — security-лог + 400.
+/// Middleware: detect injections. On a match, write a security log and return 400.
 pub async fn inject_guard(
     axum::extract::State(state): axum::extract::State<svod_kernel::AppState>,
     req: Request<Body>,
@@ -156,17 +157,16 @@ pub async fn inject_guard(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
 
-    // Путь + строка запроса (с percent-декодом для маскировки ../ → %2e%2e).
+    // Path + query string (percent-decode to catch obfuscated ../ as %2e%2e).
     let raw = uri.to_string();
     let decoded = urlencoding::decode(&raw)
         .map(|c| c.into_owned())
         .unwrap_or(raw);
     let hit = detect(&decoded);
 
-    // multipart/form-data — это бинарные загрузки файлов (аватары, вложения).
-    // Их бессмысленно сканировать на текстовые инъекции, а буфер скана (1 МБ)
-    // резал 413 любой файл крупнее мегабайта. Пропускаем — файлы едут в приватное
-    // хранилище, а не в SQL/HTML.
+    // multipart/form-data contains binary file uploads (avatars, attachments). Scanning them for
+    // text injections is pointless, and the 1 MB scan buffer returned 413 for any file larger than
+    // a megabyte. Skip them: files go to private storage, not SQL/HTML.
     let is_multipart = req
         .headers()
         .get(axum::http::header::CONTENT_TYPE)
@@ -174,19 +174,21 @@ pub async fn inject_guard(
         .map(|v| v.to_ascii_lowercase().starts_with("multipart/form-data"))
         .unwrap_or(false);
 
-    // Тело — только для методов с телом и не для доверенного MDM-приёмника.
+    // Scan the body only for methods that have one, and not for the trusted MDM receiver.
     let scan_body = hit.is_none()
         && matches!(method, Method::POST | Method::PUT | Method::PATCH)
         && !uri.path().starts_with("/api/v1/mdm/")
+        // The archive handlers enforce authentication, media type, byte limit and concurrency.
+        && !crate::admission::is_archive(&method, uri.path())
         && !is_multipart;
 
     let req = if scan_body {
         let (parts, body) = req.into_parts();
         match to_bytes(body, BODY_LIMIT).await {
             Ok(bytes) => {
-                // Совпадение в теле — повод присмотреться, а НЕ отказать: в
-                // тексте задачи путь «..&#47;src» и пример команды законны.
-                // Отказ здесь ломал обычную переписку и не добавлял защиты.
+                // A body match is a reason to take a closer look, NOT to reject the request: the
+                // text of a task may legitimately contain the path “..&#47;src” or a command
+                // example. Rejecting it broke ordinary conversations and added no protection.
                 let body_hit = std::str::from_utf8(&bytes).ok().and_then(detect);
                 if let Verdict::Observe(category) = verdict(None, body_hit) {
                     tracing::info!(
@@ -194,7 +196,7 @@ pub async fn inject_guard(
                         category,
                         method = %method,
                         path = %uri.path(),
-                        "сигнатура в теле запроса — пропущено, тело не отклоняем"
+                        "request body signature — skipped; body is not rejected"
                     );
                 }
                 Request::from_parts(parts, Body::from(bytes))
@@ -221,11 +223,11 @@ pub async fn inject_guard(
             path = %uri.path(),
             "injection attempt detected — request rejected"
         );
-        // Называем, ЧТО отвергнуто: по «Недопустимый ввод» нельзя починить
-        // собственный запрос, а отвергается здесь только адрес.
+        // Say WHAT was rejected: “Invalid input” doesn’t help someone fix their request, and only
+        // the address is rejected here.
         return (
             StatusCode::BAD_REQUEST,
-            format!("Адрес запроса отклонён: похоже на {category}"),
+            format!("Request address rejected: resembles {category}"),
         )
             .into_response();
     }
@@ -233,7 +235,7 @@ pub async fn inject_guard(
     next.run(req).await
 }
 
-/// Middleware: access-log на каждый запрос (полноценное логирование платформы).
+/// Middleware: access log for every request (full platform logging).
 pub async fn access_log(
     axum::extract::State(state): axum::extract::State<svod_kernel::AppState>,
     req: Request<Body>,
@@ -246,7 +248,7 @@ pub async fn access_log(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
-    let req_id = uuid::Uuid::new_v4().simple().to_string();
+    let req_id = svod_kernel::telemetry::trace_id().unwrap_or_else(uuid::Uuid::new_v4);
     let ip = client_ip(req.headers(), conn);
     let ua = user_agent(req.headers());
 
@@ -260,7 +262,7 @@ pub async fn access_log(
     };
     tracing::info!(
         target: "access",
-        req_id = %req_id,
+        trace_id = %req_id.simple(),
         method = %method,
         path = %path,
         status = resp.status().as_u16(),
@@ -277,48 +279,51 @@ pub async fn access_log(
 mod tests {
     use super::{Verdict, detect, verdict};
 
-    /// Сигнатуры в АДРЕСЕ по-прежнему отклоняются: там им взяться неоткуда.
+    /// Signatures in the ADDRESS are still rejected: they have no legitimate reason to be there.
     #[test]
     fn url_match_rejects_request() {
         let hit = detect("/api/v1/files/../../etc/passwd");
-        assert!(hit.is_some(), "обход каталога в адресе распознан");
+        assert!(hit.is_some(), "path traversal detected in address");
         assert_eq!(verdict(hit, None), Verdict::Reject("path_traversal"));
     }
 
-    /// Совпадение в ТЕЛЕ только наблюдаем. Это и есть суть правки: до неё
-    /// сообщение со словами «файл ../src/main.rs» отправить было нельзя.
+    /// A match in the BODY is only observed. That’s the point of this change: before it, you
+    /// couldn’t send a message containing “file ../src/main.rs”.
     #[test]
     fn body_match_is_reported_without_rejecting_request() {
         for text in [
-            "смотри файл ../src/main.rs",
-            "выполни TOK=$(cat secret)",
-            "в тесте стоит sleep(5), поэтому медленно",
-            "глянь information_schema.tables",
-            "открой консоль, там javascript: и дальше код",
+            "see file ../src/main.rs",
+            "run TOK=$(cat secret)",
+            "test includes sleep(5), so it's slow",
+            "check information_schema.tables",
+            "open the console; there's javascript: followed by code",
         ] {
             let hit = detect(text);
-            assert!(hit.is_some(), "фильтр всё ещё видит сигнатуру в «{text}»");
+            assert!(
+                hit.is_some(),
+                "filter still detects a signature in “{text}”"
+            );
             assert!(
                 matches!(verdict(None, hit), Verdict::Observe(_)),
-                "но запрос не отклоняется: «{text}»"
+                "but the request is not rejected: “{text}”"
             );
         }
     }
 
-    /// Мирный текст не трогаем вовсе.
+    /// Leave harmless text untouched.
     #[test]
     fn plain_text_is_not_flagged() {
-        assert_eq!(detect("Проверил замер на GPU, всё сходится"), None);
+        assert_eq!(detect("GPU measurement checked; everything matches"), None);
         assert_eq!(verdict(None, None), Verdict::Pass);
     }
 
-    /// Адрес важнее тела: если совпало и там и там, отказ по адресу.
+    /// The address takes precedence over the body: if both match, reject based on the address.
     #[test]
     fn url_match_takes_precedence_over_body_match() {
         assert_eq!(
             verdict(Some("xss"), Some("sqli")),
             Verdict::Reject("xss"),
-            "решает адрес"
+            "resolves the address"
         );
     }
 }

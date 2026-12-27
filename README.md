@@ -1,7 +1,7 @@
 # svod-host
 
-Порядок старта, сборка роутера, слои безопасности и журнала, гейт Swagger,
-миграции и пул соединений — всё, что одинаково у любого продукта на axum.
-Отдельно от ядра: ядро не навязывает веб-стек.
+Startup order, router construction, security and logging layers, Swagger gate,
+migrations, and connection pool — everything common to any product using axum.
+Separate from the core: the core does not mandate a web stack.
 
-Для локальной сборки разместите `svod-kernel` рядом с этим репозиторием. Все модули приложения должны использовать одну копию ядра.
+Place this crate next to `svod-kernel` in `svod/`. All modules must use the same copy of the kernel.
