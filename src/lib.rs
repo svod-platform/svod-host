@@ -72,7 +72,7 @@ pub async fn build_app_with_state(
 ) -> anyhow::Result<(Router, SocketAddr, AppState)> {
     // rustls 0.23 requires a process-wide crypto provider (for SMTP TLS modes). Installation is
     // idempotent: a repeated install returns `Err`, which we ignore.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     if cfg.seed_demo_data {
         tracing::warn!("SEED_DEMO_DATA on — seeding demo data (NOT for prod)");
